@@ -10,8 +10,14 @@ def report(findings):
     for i, finding in enumerate(findings, 1):
         if finding['pattern'] == 'loop_order_mismatch':
             dims = len(finding['indices'])
-            correct_order = finding['loop_vars']
-            fixed = 'arr[' + ']['.join(correct_order) + ']'
+
+            # Generate correct fix based on actual indices and loop vars
+            correct_indices = sorted(
+                finding['indices'],
+                key=lambda idx: finding['loop_vars'].index(idx)
+                if idx in finding['loop_vars'] else -1
+            )
+            fixed = finding['source'].split('[')[0] + '[' + ']['.join(correct_indices) + ']'
 
             print(f"[Issue {i}] Loop Order Mismatch")
             print(f"  File : {finding['file']}")
@@ -27,10 +33,11 @@ def report(findings):
             print()
             print(f"  Fix:")
             print(f"    Change '{finding['source']}' to '{fixed}'")
-            print(f"    or swap your loop order so '{finding['outer_var']}' is innermost.")
+            print(f"    or swap your loop order so '{finding['loop_vars'][-1]}' is innermost.")
             print()
             print(f"  Expected improvement: ~16x fewer cache misses")
             print(f"{'='*60}\n")
+
         elif finding['pattern'] == 'pointer_chasing':
             print(f"[Issue {i}] Pointer Chasing Detected")
             print(f"  File : {finding['file']}")

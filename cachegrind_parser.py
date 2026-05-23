@@ -35,7 +35,6 @@ def parse_annotated_output(filepath):
         if line.strip() == '':
             continue
 
-
         # Every remaining line in source section = one source line
         source_line_number += 1
 
@@ -44,8 +43,15 @@ def parse_annotated_output(filepath):
             continue
 
         # Extract all numbers with optional percentage annotations
-        numbers = re.findall(r'([\d,]+)(?:\s*\(\s*[\d.]+%(?:,\s*[\d.]+%)?\))?', line)
-        numbers = [int(n.replace(',', '')) for n in numbers if n]
+        raw_numbers = re.findall(r'([\d,]+)(?:\s*\(\s*[\d.]+%(?:,\s*[\d.]+%)?\))?', line)
+        numbers = []
+        for n in raw_numbers:
+            n = n.strip().replace(',', '')
+            if n:
+                try:
+                    numbers.append(int(n))
+                except ValueError:
+                    continue
 
         # We need at least 6 columns: Ir I1mr ILmr Dr D1mr DLmr
         if len(numbers) >= 6:
