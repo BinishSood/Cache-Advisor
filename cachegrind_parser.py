@@ -2,61 +2,63 @@ import re
 import sys
 
 def parse_annotated_output(filepath):
-    """
-    Parse cg_annotate output file.
-    Returns a list of hot lines:
-    [
-        {
-            'file': '/path/to/file.c',
-            'line': 42,
-            'd1mr': 1000000,
-            'dlmr': 63499
-        },
-        ...
-    ]
-    """
     hot_lines = []
     current_file = None
+    in_source_section = False
+    source_line_number = 0
 
     with open(filepath, 'r') as f:
         lines = f.readlines()
 
     for line in lines:
-
         # Detect current source file being annotated
         file_match = re.match(r'-- Annotated source file: (.+)', line)
         if file_match:
             current_file = file_match.group(1).strip()
+            in_source_section = True
+            source_line_number = 0
             continue
 
-        # Skip lines with dots (no data for that line)
-        if line.strip().startswith('.'):
+        # Stop at annotation summary
+        if '-- Annotation summary' in line:
+            in_source_section = False
             continue
 
-        # Match lines that have actual count data
-        # cg_annotate format: counts are comma-separated numbers, then source code
-        # Example: "2,000,000 (39.1%)  0   1,000,000 (97.4%)  63,499 ...  sum += arr[i][j]"
-        count_match = re.match(r'^\s*([\d,]+)\s', line)
-        if count_match and current_file:
-            # Extract all comma-separated numbers from the counts portion
-            # The line has multiple count columns before the source code
-            counts = re.findall(r'([\d,]+)\s+\(\s*[\d.]+%\)', line)
-            counts = [int(c.replace(',', '')) for c in counts]
+        if not in_source_section or current_file is None:
+            continue
 
-            if len(counts) >= 3:
-                # columns are: Ir, I1mr, ILmr, Dr, D1mr, DLmr, Dw, D1mw, DLmw
-                # we want D1mr (index 4) and DLmr (index 5)
-                # but not all lines have all columns, so we're cautious
-                dlmr = counts[5] if len(counts) > 5 else 0
-                d1mr = counts[4] if len(counts) > 4 else 0
+        # Skip separator lines
+        if line.startswith('---') or line.startswith('Ir_'):
+            continue
 
-                if dlmr > 0:
-                    hot_lines.append({
-                        'file': current_file,
-                        'line': None,  # we'll add line numbers next
-                        'd1mr': d1mr,
-                        'dlmr': dlmr
-                    })
+        # Skip empty lines
+        if line.strip() == '':
+            continue
+
+
+        # Every remaining line in source section = one source line
+        source_line_number += 1
+
+        # Skip dot lines (no cache activity)
+        if re.match(r'^\s+\.\s', line):
+            continue
+
+        # Extract all numbers with optional percentage annotations
+        numbers = re.findall(r'([\d,]+)(?:\s*\(\s*[\d.]+%(?:,\s*[\d.]+%)?\))?', line)
+        numbers = [int(n.replace(',', '')) for n in numbers if n]
+
+        # We need at least 6 columns: Ir I1mr ILmr Dr D1mr DLmr
+        if len(numbers) >= 6:
+            d1mr = numbers[4]
+            dlmr = numbers[5]
+
+            if dlmr > 0:
+                hot_lines.append({
+                    'file': current_file,
+                    'line': source_line_number,
+                    'd1mr': d1mr,
+                    'dlmr': dlmr
+                })
 
     return hot_lines
 
