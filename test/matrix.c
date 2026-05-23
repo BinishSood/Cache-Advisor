@@ -10,7 +10,7 @@ int main() {
     // BAD: column-major access on a row-major array
     for (int j = 0; j < N; j++)
         for (int i = 0; i < N; i++)
-            sum += arr[j][i];
+            sum += arr[i][j];
 
     printf("Sum: %d\n", sum);
     return 0;
