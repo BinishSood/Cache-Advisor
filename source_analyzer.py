@@ -19,22 +19,19 @@ def get_loop_variable(for_node):
     return None
 
 
-def get_enclosing_for_loops(root_node, target_line):
+def get_enclosing_loops(root_node, target_line):
     """
-    Find all for_statement nodes that contain the target line.
-    Returns them ordered from outermost to innermost.
+    Find all for_statement and while_statement nodes containing target line.
+    Returns them outermost to innermost.
     """
     enclosing = []
 
     def walk(node):
-        # tree-sitter lines are 0-indexed, our lines are 1-indexed
-        start = node.start_point[0] + 1
-        end = node.end_point[0] + 1
-
-        if node.type == 'for_statement':
+        if node.type in ('for_statement', 'while_statement'):
+            start = node.start_point[0] + 1
+            end = node.end_point[0] + 1
             if start <= target_line <= end:
                 enclosing.append(node)
-
         for child in node.children:
             walk(child)
 
@@ -42,36 +39,65 @@ def get_enclosing_for_loops(root_node, target_line):
     return enclosing
 
 
+def find_pointer_chase(loop_node):
+    """
+    Look for pattern: var = var->field inside a loop body.
+    Returns (var_name, field_name) if found, None otherwise.
+    """
+    def walk(node):
+        if node.type == 'assignment_expression':
+            children = [c for c in node.children if c.type != '=']
+            if len(children) == 2:
+                left = children[0]
+                right = children[1]
+                if (left.type == 'identifier' and
+                        right.type == 'field_expression'):
+                    right_children = [c for c in right.children
+                                      if c.type not in ('->', '.')]
+                    if len(right_children) == 2:
+                        obj = right_children[0]
+                        field = right_children[1]
+                        if (obj.type == 'identifier' and
+                                obj.text.decode() == left.text.decode()):
+                            return (left.text.decode(), field.text.decode())
+        for child in node.children:
+            result = walk(child)
+            if result:
+                return result
+        return None
+
+    return walk(loop_node)
+
+
 def get_subscript_indices(subscript_node):
     """
     Extract indices from a subscript_expression node.
     arr[i][j] -> returns ['i', 'j']
-    Works recursively since arr[i][j] is nested:
-    subscript(subscript(arr, i), j)
     """
     indices = []
 
     def extract(node):
         if node.type == 'subscript_expression':
-            # left side might be another subscript_expression
             extract(node.children[0])
-            # the index is the child between [ and ]
             for child in node.children:
                 if child.type == 'identifier' and child != node.children[0]:
                     indices.append(child.text.decode())
-        
+
     extract(subscript_node)
     return indices
 
 
 def find_subscript_on_line(root_node, target_line):
+    """
+    Find outermost subscript_expression nodes on the target line.
+    """
     results = []
 
     def walk(node):
         if node.type == 'subscript_expression':
             if node.start_point[0] + 1 == target_line:
                 results.append(node)
-                return  # don't recurse into nested subscripts
+                return
         for child in node.children:
             walk(child)
 
@@ -95,36 +121,57 @@ def analyze_file(filepath, hot_lines):
     for entry in hot_lines:
         line = entry['line']
 
-        # Find enclosing for loops
-        loops = get_enclosing_for_loops(root, line)
-        loop_vars = [get_loop_variable(l) for l in loops]
+        # Find enclosing loops (for and while)
+        loops = get_enclosing_loops(root, line)
+
+        # Check for pointer chasing in enclosing loops
+        pointer_chase = None
+        for loop in loops:
+            result = find_pointer_chase(loop)
+            if result:
+                pointer_chase = result
+                break
 
         # Find subscript expressions on this line
         subscripts = find_subscript_on_line(root, line)
+        loop_vars = [get_loop_variable(l) for l in loops
+                     if l.type == 'for_statement']
 
-        for subscript in subscripts:
-            indices = get_subscript_indices(subscript)
-
+        if subscripts:
+            for subscript in subscripts:
+                indices = get_subscript_indices(subscript)
+                results.append({
+                    'file': filepath,
+                    'line': line,
+                    'd1mr': entry['d1mr'],
+                    'dlmr': entry['dlmr'],
+                    'loop_vars': loop_vars,
+                    'indices': indices,
+                    'source': subscript.text.decode(),
+                    'pointer_chase': pointer_chase
+                })
+        else:
+            # Hot line with no subscript - could be pointer chasing
             results.append({
                 'file': filepath,
                 'line': line,
                 'd1mr': entry['d1mr'],
                 'dlmr': entry['dlmr'],
-                'loop_vars': loop_vars,       # [outer_var, inner_var]
-                'indices': indices,            # [first_index, second_index]
-                'source': subscript.text.decode()
+                'loop_vars': loop_vars,
+                'indices': [],
+                'source': None,
+                'pointer_chase': pointer_chase
             })
 
     return results
 
 
 if __name__ == "__main__":
-    # Quick test
     from cachegrind_parser import parse_annotated_output
 
-    hot_lines = parse_annotated_output('annotated.txt')
+    hot_lines = parse_annotated_output('annotated_ll.txt')
     print("Hot lines:", hot_lines)
 
-    results = analyze_file('matrix.c', hot_lines)
+    results = analyze_file('test/linked_list.c', hot_lines)
     for r in results:
         print(r)

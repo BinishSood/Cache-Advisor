@@ -28,6 +28,22 @@ def report(findings):
             print()
             print(f"  Expected improvement: ~16x fewer cache misses")
             print(f"{'='*60}\n")
+        elif finding['pattern'] == 'pointer_chasing':
+            print(f"[Issue {i}] Pointer Chasing Detected")
+            print(f"  File : {finding['file']}")
+            print(f"  Line : {finding['line']}")
+            print(f"  Stats: {finding['dlmr']:,} last-level cache misses")
+            print()
+            print(f"  Problem:")
+            print(f"    '{finding['var_name']}' is updated via '{finding['var_name']}->{finding['field_name']}'")
+            print(f"    each iteration. Each node may be at a random memory")
+            print(f"    location, causing a cache miss on every access.")
+            print()
+            print(f"  Fix:")
+            print(f"    If traversal is the primary operation, consider")
+            print(f"    replacing the linked list with an array. Sequential")
+            print(f"    array access causes ~16x fewer cache misses.")
+            print(f"{'='*60}\n")
 
 
 if __name__ == "__main__":
