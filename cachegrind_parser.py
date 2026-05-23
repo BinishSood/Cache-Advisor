@@ -60,6 +60,13 @@ def parse_annotated_output(filepath):
                     'dlmr': dlmr
                 })
 
+    # Calculate total dlmr across all lines
+    total_dlmr = sum(h['dlmr'] for h in hot_lines)
+
+    # Only keep lines responsible for more than 1% of total misses
+    if total_dlmr > 0:
+        hot_lines = [h for h in hot_lines if h['dlmr'] / total_dlmr > 0.01]
+
     return hot_lines
 
 
