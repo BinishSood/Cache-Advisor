@@ -9,6 +9,10 @@ def report(findings):
 
     for i, finding in enumerate(findings, 1):
         if finding['pattern'] == 'loop_order_mismatch':
+            dims = len(finding['indices'])
+            correct_order = finding['loop_vars']
+            fixed = 'arr[' + ']['.join(correct_order) + ']'
+
             print(f"[Issue {i}] Loop Order Mismatch")
             print(f"  File : {finding['file']}")
             print(f"  Line : {finding['line']}")
@@ -18,13 +22,12 @@ def report(findings):
             print(f"  Problem:")
             print(f"    '{finding['inner_var']}' is the inner loop variable but appears")
             print(f"    in the leftmost index of '{finding['source']}'.")
-            print(f"    In C, 2D arrays are stored row-major, so the leftmost")
+            print(f"    In C, {dims}D arrays are stored row-major, so the leftmost")
             print(f"    index should change slowest (outer loop).")
             print()
             print(f"  Fix:")
-            fixed = f"arr[{finding['outer_var']}][{finding['inner_var']}]"
             print(f"    Change '{finding['source']}' to '{fixed}'")
-            print(f"    or swap your loop order so '{finding['outer_var']}' is inner.")
+            print(f"    or swap your loop order so '{finding['outer_var']}' is innermost.")
             print()
             print(f"  Expected improvement: ~16x fewer cache misses")
             print(f"{'='*60}\n")

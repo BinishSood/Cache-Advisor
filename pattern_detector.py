@@ -1,21 +1,33 @@
 def detect_loop_order_mismatch(analysis):
-    """
-    Detect if a 2D array is being accessed with wrong loop order.
-    Returns a finding dict if bad pattern detected, None otherwise.
-    """
     loop_vars = analysis['loop_vars']
     indices = analysis['indices']
 
-    # Need exactly 2 loop vars and 2 indices
+    # Need at least 2 loop vars and 2 indices
     if len(loop_vars) < 2 or len(indices) < 2:
         return None
 
-    outer_var = loop_vars[0]
-    inner_var = loop_vars[1]
-    first_index = indices[0]
+    # Only check indices that are loop variables (ignore constants)
+    # Match each index position to which loop level it belongs
+    var_to_level = {var: i for i, var in enumerate(loop_vars)}
 
-    # Bad pattern: inner loop variable in leftmost index position
-    if first_index == inner_var:
+    # Get the loop level for each index (skip constants)
+    index_levels = []
+    for idx in indices:
+        if idx in var_to_level:
+            index_levels.append(var_to_level[idx])
+
+    # If fewer than 2 indices are loop variables, can't determine order
+    if len(index_levels) < 2:
+        return None
+
+    # Good order: index levels should be increasing (outer to inner)
+    # e.g. [0, 1, 2] is good, [2, 1, 0] is bad
+    is_bad = any(index_levels[i] > index_levels[i+1] 
+                 for i in range(len(index_levels)-1))
+
+    if is_bad:
+        inner_var = loop_vars[-1]
+        outer_var = loop_vars[0]
         return {
             'pattern': 'loop_order_mismatch',
             'file': analysis['file'],
@@ -25,7 +37,8 @@ def detect_loop_order_mismatch(analysis):
             'source': analysis['source'],
             'inner_var': inner_var,
             'outer_var': outer_var,
-            'indices': indices
+            'indices': indices,
+            'loop_vars': loop_vars
         }
 
     return None
