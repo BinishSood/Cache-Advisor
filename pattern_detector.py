@@ -1,3 +1,34 @@
+CACHE_LINE_SIZE = 64
+
+def detect_struct_stride(analysis):
+    """
+    Detect when only one field of a large struct array is accessed in a loop.
+    """
+    struct_info = analysis.get('struct_info')
+    if not struct_info:
+        return None
+
+    struct_size = struct_info.get('struct_size')
+    if not struct_size:
+        return None
+
+    # Only flag if struct is larger than one cache line
+    if struct_size <= CACHE_LINE_SIZE:
+        return None
+
+    return {
+        'pattern': 'struct_stride',
+        'file': analysis['file'],
+        'line': analysis['line'],
+        'dlmr': analysis['dlmr'],
+        'd1mr': analysis['d1mr'],
+        'source': analysis['source'],
+        'array_name': struct_info['array_name'],
+        'field_name': struct_info['field_name'],
+        'array_type': struct_info['array_type'],
+        'struct_size': struct_size
+    }
+
 def detect_loop_order_mismatch(analysis):
     loop_vars = analysis['loop_vars']
     indices = analysis['indices']
@@ -76,6 +107,12 @@ def detect_patterns(analyses):
 
         # Pattern 2: pointer chasing
         result = detect_pointer_chasing(analysis)
+        if result:
+            findings.append(result)
+            continue
+
+        # Pattern 3: struct stride
+        result = detect_struct_stride(analysis)
         if result:
             findings.append(result)
 

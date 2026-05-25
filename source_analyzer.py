@@ -1,14 +1,12 @@
+import re
 import tree_sitter_c
 from tree_sitter import Language, Parser
 
 C_LANGUAGE = Language(tree_sitter_c.language())
 parser = Parser(C_LANGUAGE)
 
+
 def get_loop_variable(for_node):
-    """
-    Extract the loop variable name from a for_statement node.
-    e.g. for (int i = 0; ...) -> returns 'i'
-    """
     for child in for_node.children:
         if child.type == 'declaration':
             for subchild in child.children:
@@ -20,10 +18,6 @@ def get_loop_variable(for_node):
 
 
 def get_enclosing_loops(root_node, target_line):
-    """
-    Find all for_statement and while_statement nodes containing target line.
-    Returns them outermost to innermost.
-    """
     enclosing = []
 
     def walk(node):
@@ -40,10 +34,6 @@ def get_enclosing_loops(root_node, target_line):
 
 
 def find_pointer_chase(loop_node):
-    """
-    Look for pattern: var = var->field inside a loop body.
-    Returns (var_name, field_name) if found, None otherwise.
-    """
     def walk(node):
         if node.type == 'assignment_expression':
             children = [c for c in node.children if c.type != '=']
@@ -70,10 +60,6 @@ def find_pointer_chase(loop_node):
 
 
 def get_subscript_indices(subscript_node):
-    """
-    Extract indices from a subscript_expression node.
-    arr[i][j] -> returns ['i', 'j']
-    """
     indices = []
 
     def extract(node):
@@ -88,9 +74,6 @@ def get_subscript_indices(subscript_node):
 
 
 def find_subscript_on_line(root_node, target_line):
-    """
-    Find outermost subscript_expression nodes on the target line.
-    """
     results = []
 
     def walk(node):
@@ -105,11 +88,108 @@ def find_subscript_on_line(root_node, target_line):
     return results
 
 
+def find_field_access_on_line(root_node, target_line):
+    """
+    Find array[index].field patterns on the target line.
+    Returns list of (array_name, index, field_name) tuples.
+    """
+    results = []
+
+    def walk(node):
+        if node.type == 'field_expression':
+            if node.start_point[0] + 1 == target_line:
+                children = [c for c in node.children
+                            if c.type not in ('.', '->')]
+                if len(children) == 2:
+                    obj = children[0]
+                    field = children[1]
+                    if obj.type == 'subscript_expression':
+                        sub_children = [c for c in obj.children
+                                        if c.type not in ('[', ']')]
+                        if len(sub_children) == 2:
+                            array_name = sub_children[0].text.decode()
+                            index = sub_children[1].text.decode()
+                            field_name = field.text.decode()
+                            results.append((array_name, index, field_name))
+                return
+        for child in node.children:
+            walk(child)
+
+    walk(root_node)
+    return results
+
+
+def estimate_struct_size(struct_node):
+    """
+    Estimate struct size by summing field sizes.
+    """
+    type_sizes = {
+        'char': 1,
+        'short': 2,
+        'int': 4,
+        'long': 8,
+        'float': 4,
+        'double': 8,
+    }
+    total = 0
+    for child in struct_node.children:
+        if child.type == 'field_declaration_list':
+            for field in child.children:
+                if field.type == 'field_declaration':
+                    field_text = field.text.decode()
+                    array_match = re.search(r'\[(\d+)\]', field_text)
+                    for type_name, size in type_sizes.items():
+                        if type_name in field_text:
+                            if array_match:
+                                total += size * int(array_match.group(1))
+                            else:
+                                total += size
+                            break
+    return total if total > 0 else None
+
+
+def find_struct_size(root_node, struct_name):
+    """
+    Find a struct definition by name and estimate its size.
+    """
+    def walk(node):
+        if node.type == 'type_definition':
+            type_text = node.text.decode()
+            if struct_name in type_text and 'struct' in type_text:
+                for child in node.children:
+                    if child.type == 'struct_specifier':
+                        return estimate_struct_size(child)
+        for child in node.children:
+            result = walk(child)
+            if result is not None:
+                return result
+        return None
+
+    return walk(root_node)
+
+
+def find_array_type(root_node, array_name):
+    """
+    Find the type of an array variable.
+    e.g. 'Item items[N]' -> returns 'Item'
+    """
+    def walk(node):
+        if node.type == 'declaration':
+            text = node.text.decode()
+            if array_name in text and '[' in text:
+                parts = text.strip().split()
+                if len(parts) >= 2:
+                    return parts[0]
+        for child in node.children:
+            result = walk(child)
+            if result is not None:
+                return result
+        return None
+
+    return walk(root_node)
+
+
 def analyze_file(filepath, hot_lines):
-    """
-    Given a source file and list of hot lines,
-    return structural analysis for each hot line.
-    """
     with open(filepath, 'r') as f:
         source = f.read().encode()
 
@@ -121,10 +201,8 @@ def analyze_file(filepath, hot_lines):
     for entry in hot_lines:
         line = entry['line']
 
-        # Find enclosing loops (for and while)
         loops = get_enclosing_loops(root, line)
 
-        # Check for pointer chasing in enclosing loops
         pointer_chase = None
         for loop in loops:
             result = find_pointer_chase(loop)
@@ -132,11 +210,38 @@ def analyze_file(filepath, hot_lines):
                 pointer_chase = result
                 break
 
-        # Find subscript expressions on this line
-        subscripts = find_subscript_on_line(root, line)
         loop_vars = [get_loop_variable(l) for l in loops
                      if l.type == 'for_statement']
 
+        # Check for array[index].field pattern
+        field_accesses = find_field_access_on_line(root, line)
+        if field_accesses:
+            for array_name, index, field_name in field_accesses:
+                array_type = find_array_type(root, array_name)
+                struct_size = None
+                if array_type:
+                    struct_size = find_struct_size(root, array_type)
+
+                results.append({
+                    'file': filepath,
+                    'line': line,
+                    'd1mr': entry['d1mr'],
+                    'dlmr': entry['dlmr'],
+                    'loop_vars': loop_vars,
+                    'indices': [index],
+                    'source': f"{array_name}[{index}].{field_name}",
+                    'pointer_chase': None,
+                    'struct_info': {
+                        'array_name': array_name,
+                        'field_name': field_name,
+                        'array_type': array_type,
+                        'struct_size': struct_size
+                    }
+                })
+            continue
+
+        # Check for regular subscript expressions
+        subscripts = find_subscript_on_line(root, line)
         if subscripts:
             for subscript in subscripts:
                 indices = get_subscript_indices(subscript)
@@ -148,10 +253,10 @@ def analyze_file(filepath, hot_lines):
                     'loop_vars': loop_vars,
                     'indices': indices,
                     'source': subscript.text.decode(),
-                    'pointer_chase': pointer_chase
+                    'pointer_chase': pointer_chase,
+                    'struct_info': None
                 })
         else:
-            # Hot line with no subscript - could be pointer chasing
             results.append({
                 'file': filepath,
                 'line': line,
@@ -160,7 +265,8 @@ def analyze_file(filepath, hot_lines):
                 'loop_vars': loop_vars,
                 'indices': [],
                 'source': None,
-                'pointer_chase': pointer_chase
+                'pointer_chase': pointer_chase,
+                'struct_info': None
             })
 
     return results
@@ -169,9 +275,9 @@ def analyze_file(filepath, hot_lines):
 if __name__ == "__main__":
     from cachegrind_parser import parse_annotated_output
 
-    hot_lines = parse_annotated_output('annotated_ll.txt')
+    hot_lines = parse_annotated_output('annotated_struct.txt')
     print("Hot lines:", hot_lines)
 
-    results = analyze_file('test/linked_list.c', hot_lines)
+    results = analyze_file('test/struct_access.c', hot_lines)
     for r in results:
         print(r)

@@ -54,6 +54,25 @@ def report(findings):
             print(f"    replacing the linked list with an array. Sequential")
             print(f"    array access causes ~16x fewer cache misses.")
             print(f"{'='*60}\n")
+        elif finding['pattern'] == 'struct_stride':
+            print(f"[Issue {i}] Large Struct Field Access")
+            print(f"  File : {finding['file']}")
+            print(f"  Line : {finding['line']}")
+            print(f"  Code : {finding['source']}")
+            print(f"  Stats: {finding['dlmr']:,} last-level cache misses")
+            print()
+            print(f"  Problem:")
+            print(f"    '{finding['array_type']}' is {finding['struct_size']} bytes — ")
+            print(f"    {finding['struct_size'] // 64}x larger than a cache line (64 bytes).")
+            print(f"    Accessing only '{finding['field_name']}' loads the entire")
+            print(f"    struct into cache, wasting most of it.")
+            print()
+            print(f"  Fix:")
+            print(f"    Extract '{finding['field_name']}' into its own array:")
+            print(f"    int {finding['field_name']}s[N];")
+            print(f"    Access {finding['field_name']}s[i] instead of")
+            print(f"    {finding['source']}.")
+            print(f"{'='*60}\n")
 
 
 if __name__ == "__main__":
