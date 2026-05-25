@@ -1,4 +1,5 @@
 import re
+import os
 import tree_sitter_c
 from tree_sitter import Language, Parser
 
@@ -189,18 +190,45 @@ def find_array_type(root_node, array_name):
     return walk(root_node)
 
 
-def analyze_file(filepath, hot_lines):
-    with open(filepath, 'r') as f:
-        source = f.read().encode()
-
-    tree = parser.parse(source)
-    root = tree.root_node
+def analyze_files(filepaths, hot_lines):
+    """
+    Given a list of source files and hot lines,
+    analyze each hot line against the correct source file.
+    """
+    # Build a map of filepath -> (source, tree)
+    file_trees = {}
+    for filepath in filepaths:
+        try:
+            with open(filepath, 'r') as f:
+                source = f.read().encode()
+            tree = parser.parse(source)
+            file_trees[filepath] = (source, tree)
+        except Exception as e:
+            print(f"Warning: could not parse {filepath}: {e}")
 
     results = []
 
     for entry in hot_lines:
+        hot_file = entry['file']
         line = entry['line']
 
+        # Find the matching source file
+        matched_filepath = None
+        for filepath in filepaths:
+            if os.path.abspath(filepath) == os.path.abspath(hot_file):
+                matched_filepath = filepath
+                break
+            if filepath.endswith(os.path.basename(hot_file)):
+                matched_filepath = filepath
+                break
+
+        if matched_filepath is None or matched_filepath not in file_trees:
+            continue
+
+        source, tree = file_trees[matched_filepath]
+        root = tree.root_node
+
+        # Rest of analysis — same as before
         loops = get_enclosing_loops(root, line)
 
         pointer_chase = None
@@ -223,7 +251,7 @@ def analyze_file(filepath, hot_lines):
                     struct_size = find_struct_size(root, array_type)
 
                 results.append({
-                    'file': filepath,
+                    'file': matched_filepath,
                     'line': line,
                     'd1mr': entry['d1mr'],
                     'dlmr': entry['dlmr'],
@@ -240,13 +268,12 @@ def analyze_file(filepath, hot_lines):
                 })
             continue
 
-        # Check for regular subscript expressions
         subscripts = find_subscript_on_line(root, line)
         if subscripts:
             for subscript in subscripts:
                 indices = get_subscript_indices(subscript)
                 results.append({
-                    'file': filepath,
+                    'file': matched_filepath,
                     'line': line,
                     'd1mr': entry['d1mr'],
                     'dlmr': entry['dlmr'],
@@ -258,7 +285,7 @@ def analyze_file(filepath, hot_lines):
                 })
         else:
             results.append({
-                'file': filepath,
+                'file': matched_filepath,
                 'line': line,
                 'd1mr': entry['d1mr'],
                 'dlmr': entry['dlmr'],
