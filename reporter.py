@@ -77,13 +77,17 @@ def report(findings):
                 l1_size = get_l1_cache_size()
                 block_size = calculate_block_size(l1_size, num_arrays, element_size)
 
+                # Use actual loop bounds from analysis, not hardcoded 'N'
+                loop_nest = finding.get('loop_nest', [])
+                if not loop_nest:
+                    loop_nest = [(var, 'N', '1') for var in finding['loop_vars']]
+
                 # Fix body lines to use corrected index order before tiling
                 corrected_body = []
                 for bl in finding['body_lines']:
                     corrected = bl.replace(finding['source'], fixed)
                     corrected_body.append(corrected)
 
-                loop_nest = [(var, 'N', '1') for var in finding['loop_vars']]
                 tiled_code = generate_tiled_code(loop_nest, corrected_body, block_size)
 
                 print(f"  {DIM}Tip: After fixing loop order, also consider")
@@ -128,7 +132,8 @@ def report(findings):
             print()
             print(f"  {GREEN}{BOLD}Fix:{RESET}")
             print(f"    Extract {CYAN}'{finding['field_name']}'{RESET} into its own array:")
-            print(f"    {GREEN}int {finding['field_name']}s[N];{RESET}")
+            print(f"    {GREEN}int {finding['field_name']}s[<size>];{RESET}")
+            print(f"    {DIM}// Replace <size> with your array size{RESET}")
             print(f"    Access {GREEN}{finding['field_name']}s[i]{RESET} instead of {CYAN}{finding['source']}{RESET}.")
             print(f"{DIM}{'='*60}{RESET}\n")
 
