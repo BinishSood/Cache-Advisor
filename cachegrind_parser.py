@@ -35,6 +35,12 @@ def parse_annotated_output(filepath):
         if line.strip() == '':
             continue
 
+        # Handle "-- line N --" markers
+        line_marker = re.match(r'^-- line (\d+) -+', line)
+        if line_marker:
+            source_line_number = int(line_marker.group(1)) - 1
+            continue
+
         # Every remaining line in source section = one source line
         source_line_number += 1
 
