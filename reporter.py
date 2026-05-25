@@ -59,7 +59,7 @@ def report(findings):
                     print(f"  applying the fix.{RESET}")
                     print()
 
-            # Tiling suggestion with actual code for 3+ loops
+            # Tiling suggestion with corrected code for 3+ loops
             if len(finding['loop_vars']) >= 3 and finding.get('body_lines'):
                 from loop_tiler import (get_l1_cache_size, calculate_block_size,
                                         detect_element_size, generate_tiled_code)
@@ -77,8 +77,14 @@ def report(findings):
                 l1_size = get_l1_cache_size()
                 block_size = calculate_block_size(l1_size, num_arrays, element_size)
 
+                # Fix body lines to use corrected index order before tiling
+                corrected_body = []
+                for bl in finding['body_lines']:
+                    corrected = bl.replace(finding['source'], fixed)
+                    corrected_body.append(corrected)
+
                 loop_nest = [(var, 'N', '1') for var in finding['loop_vars']]
-                tiled_code = generate_tiled_code(loop_nest, finding['body_lines'], block_size)
+                tiled_code = generate_tiled_code(loop_nest, corrected_body, block_size)
 
                 print(f"  {DIM}Tip: After fixing loop order, also consider")
                 print(f"  loop tiling for further improvement.")
