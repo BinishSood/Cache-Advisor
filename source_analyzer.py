@@ -90,10 +90,6 @@ def find_subscript_on_line(root_node, target_line):
 
 
 def find_field_access_on_line(root_node, target_line):
-    """
-    Find array[index].field patterns on the target line.
-    Returns list of (array_name, index, field_name) tuples.
-    """
     results = []
 
     def walk(node):
@@ -121,16 +117,9 @@ def find_field_access_on_line(root_node, target_line):
 
 
 def estimate_struct_size(struct_node):
-    """
-    Estimate struct size by summing field sizes.
-    """
     type_sizes = {
-        'char': 1,
-        'short': 2,
-        'int': 4,
-        'long': 8,
-        'float': 4,
-        'double': 8,
+        'char': 1, 'short': 2, 'int': 4,
+        'long': 8, 'float': 4, 'double': 8,
     }
     total = 0
     for child in struct_node.children:
@@ -150,9 +139,6 @@ def estimate_struct_size(struct_node):
 
 
 def find_struct_size(root_node, struct_name):
-    """
-    Find a struct definition by name and estimate its size.
-    """
     def walk(node):
         if node.type == 'type_definition':
             type_text = node.text.decode()
@@ -170,10 +156,6 @@ def find_struct_size(root_node, struct_name):
 
 
 def find_array_type(root_node, array_name):
-    """
-    Find the type of an array variable.
-    e.g. 'Item items[N]' -> returns 'Item'
-    """
     def walk(node):
         if node.type == 'declaration':
             text = node.text.decode()
@@ -190,12 +172,71 @@ def find_array_type(root_node, array_name):
     return walk(root_node)
 
 
+def extract_loop_info_from_node(for_node):
+    """
+    Extract (variable, upper_bound, step) from a for_statement node.
+    """
+    var = None
+    bound = None
+    step = '1'
+
+    for child in for_node.children:
+        if child.type == 'declaration':
+            for sub in child.children:
+                if sub.type == 'init_declarator':
+                    for token in sub.children:
+                        if token.type == 'identifier':
+                            var = token.text.decode()
+                            break
+
+        elif child.type == 'binary_expression':
+            children = [c for c in child.children
+                        if c.type not in ('<', '<=', '>', '>=')]
+            if len(children) >= 2:
+                bound = children[1].text.decode()
+
+        elif child.type == 'update_expression':
+            step = '1'
+
+    return var, bound, step
+
+
+def extract_loop_nest(root_node, target_line):
+    """
+    Extract full loop nest information for tiling.
+    Returns (loop_info, body_lines) where loop_info is
+    list of (var, bound, step) for each enclosing for loop.
+    """
+    loops = get_enclosing_loops(root_node, target_line)
+    for_loops = [l for l in loops if l.type == 'for_statement']
+
+    loop_info = []
+    for loop in for_loops:
+        var, bound, step = extract_loop_info_from_node(loop)
+        if var and bound:
+            loop_info.append((var, bound, step))
+
+    # Get body of innermost loop
+    body_lines = []
+    if for_loops:
+        innermost = for_loops[-1]
+        body_text = innermost.text.decode()
+        lines = body_text.split('\n')
+        in_body = False
+        for line in lines:
+            if in_body:
+                body_lines.append(line)
+            if line.strip().startswith('for') and ')' in line:
+                in_body = True
+
+    return loop_info, body_lines
+
+
 def analyze_files(filepaths, hot_lines):
     """
     Given a list of source files and hot lines,
     analyze each hot line against the correct source file.
     """
-    # Build a map of filepath -> (source, tree)
     file_trees = {}
     for filepath in filepaths:
         try:
@@ -212,7 +253,6 @@ def analyze_files(filepaths, hot_lines):
         hot_file = entry['file']
         line = entry['line']
 
-        # Find the matching source file
         matched_filepath = None
         for filepath in filepaths:
             if os.path.abspath(filepath) == os.path.abspath(hot_file):
@@ -228,7 +268,6 @@ def analyze_files(filepaths, hot_lines):
         source, tree = file_trees[matched_filepath]
         root = tree.root_node
 
-        # Rest of analysis — same as before
         loops = get_enclosing_loops(root, line)
 
         pointer_chase = None
@@ -240,6 +279,9 @@ def analyze_files(filepaths, hot_lines):
 
         loop_vars = [get_loop_variable(l) for l in loops
                      if l.type == 'for_statement']
+
+        # Extract loop nest info for tiling
+        loop_nest, body_lines = extract_loop_nest(root, line)
 
         # Check for array[index].field pattern
         field_accesses = find_field_access_on_line(root, line)
@@ -264,7 +306,9 @@ def analyze_files(filepaths, hot_lines):
                         'field_name': field_name,
                         'array_type': array_type,
                         'struct_size': struct_size
-                    }
+                    },
+                    'loop_nest': loop_nest,
+                    'body_lines': body_lines
                 })
             continue
 
@@ -281,7 +325,9 @@ def analyze_files(filepaths, hot_lines):
                     'indices': indices,
                     'source': subscript.text.decode(),
                     'pointer_chase': pointer_chase,
-                    'struct_info': None
+                    'struct_info': None,
+                    'loop_nest': loop_nest,
+                    'body_lines': body_lines
                 })
         else:
             results.append({
@@ -293,7 +339,9 @@ def analyze_files(filepaths, hot_lines):
                 'indices': [],
                 'source': None,
                 'pointer_chase': pointer_chase,
-                'struct_info': None
+                'struct_info': None,
+                'loop_nest': loop_nest,
+                'body_lines': body_lines
             })
 
     return results
@@ -305,6 +353,6 @@ if __name__ == "__main__":
     hot_lines = parse_annotated_output('annotated_struct.txt')
     print("Hot lines:", hot_lines)
 
-    results = analyze_file('test/struct_access.c', hot_lines)
+    results = analyze_files(['test/struct_access.c'], hot_lines)
     for r in results:
         print(r)

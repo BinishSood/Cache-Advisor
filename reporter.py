@@ -1,3 +1,5 @@
+import re
+
 # ANSI color codes
 RED = '\033[91m'
 YELLOW = '\033[93m'
@@ -43,7 +45,49 @@ def report(findings):
             print()
             print(f"  {GREEN}{BOLD}Fix:{RESET}")
             print(f"    Change {CYAN}'{finding['source']}'{RESET} to {GREEN}'{fixed}'{RESET}")
-            print(f"    or swap your loop order so {YELLOW}'{finding['loop_vars'][-1]}'{RESET} is innermost.")
+            print(f"    or swap your loop order so '{finding['loop_vars'][-1]}' is innermost.")
+            print()
+
+            # Multiple arrays disclaimer
+            if finding.get('body_lines'):
+                body = ' '.join(finding['body_lines'])
+                array_accesses = re.findall(r'\w+\[', body)
+                if len(array_accesses) > 1:
+                    print(f"  {YELLOW}Note: Multiple arrays accessed on this line.")
+                    print(f"  Fixing one array's access pattern may affect")
+                    print(f"  others. Review all accesses together before")
+                    print(f"  applying the fix.{RESET}")
+                    print()
+
+            # Tiling suggestion with actual code for 3+ loops
+            if len(finding['loop_vars']) >= 3 and finding.get('body_lines'):
+                from loop_tiler import (get_l1_cache_size, calculate_block_size,
+                                        detect_element_size, generate_tiled_code)
+
+                source_code = ''
+                try:
+                    with open(finding['file'], 'r') as f:
+                        source_code = f.read()
+                except Exception:
+                    pass
+
+                array_names = re.findall(r'(\w+)\[', ' '.join(finding['body_lines']))
+                num_arrays = max(len(array_names), 1)
+                element_size = detect_element_size(source_code, array_names)
+                l1_size = get_l1_cache_size()
+                block_size = calculate_block_size(l1_size, num_arrays, element_size)
+
+                loop_nest = [(var, 'N', '1') for var in finding['loop_vars']]
+                tiled_code = generate_tiled_code(loop_nest, finding['body_lines'], block_size)
+
+                print(f"  {DIM}Tip: After fixing loop order, also consider")
+                print(f"  loop tiling for further improvement.")
+                print(f"  Here is the tiled version (block size {block_size}):{RESET}")
+                print()
+                for line in tiled_code.split('\n'):
+                    print(f"    {CYAN}{line}{RESET}")
+                print()
+
             print(f"{DIM}{'='*60}{RESET}\n")
 
         elif finding['pattern'] == 'pointer_chasing':
@@ -82,13 +126,32 @@ def report(findings):
             print(f"    Access {GREEN}{finding['field_name']}s[i]{RESET} instead of {CYAN}{finding['source']}{RESET}.")
             print(f"{DIM}{'='*60}{RESET}\n")
 
+        elif finding['pattern'] == 'loop_tiling':
+            print(f"{YELLOW}{BOLD}[Issue {i}] Loop Tiling Opportunity{RESET}")
+            print(f"  {YELLOW}{BOLD}File{RESET}  : {finding['file']}")
+            print(f"  {YELLOW}{BOLD}Line{RESET}  : {finding['line']}")
+            print(f"  {YELLOW}{BOLD}Code{RESET}  : {CYAN}{finding['source']}{RESET}")
+            print(f"  {YELLOW}{BOLD}Stats{RESET} : {RED}{finding['dlmr']:,} last-level cache misses{RESET}")
+            print()
+            print(f"  {MAGENTA}{BOLD}Problem:{RESET}")
+            print(f"    This loop nest has high cache misses even with")
+            print(f"    correct loop order. The working set is too large")
+            print(f"    to fit in L1 cache ({finding['l1_size']//1024}KB).")
+            print()
+            print(f"  {GREEN}{BOLD}Fix — Apply loop tiling with block size {finding['block_size']}:{RESET}")
+            print()
+            for line in finding['tiled_code'].split('\n'):
+                print(f"    {CYAN}{line}{RESET}")
+            print()
+            print(f"{DIM}{'='*60}{RESET}\n")
+
 
 if __name__ == "__main__":
     from cachegrind_parser import parse_annotated_output
-    from source_analyzer import analyze_file
+    from source_analyzer import analyze_files
     from pattern_detector import detect_patterns
 
     hot_lines = parse_annotated_output('annotated.txt')
-    analyses = analyze_file('matrix.c', hot_lines)
+    analyses = analyze_files(['matrix.c'], hot_lines)
     findings = detect_patterns(analyses)
     report(findings)
