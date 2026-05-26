@@ -1,27 +1,28 @@
 import sys
 import os
 import subprocess
+import argparse
+import loop_tiler
 from cachegrind_parser import parse_annotated_output
 from source_analyzer import analyze_files
 from pattern_detector import detect_patterns
 from reporter import report
 
 
-def find_c_files(directory):
-    """Find all .c files in a directory recursively."""
-    c_files = []
+def find_source_files(directory):
+    """Find all .c and .cpp files in a directory recursively."""
+    source_files = []
     for root, dirs, files in os.walk(directory):
-        # Skip test directory
-        dirs[:] = [d for d in dirs if d != 'test']
+        dirs[:] = [d for d in dirs if d not in ('test', '__pycache__')]
         for f in files:
-            if f.endswith('.c'):
-                c_files.append(os.path.join(root, f))
-    return c_files
+            if f.endswith(('.c', '.cpp', '.cc', '.cxx')):
+                source_files.append(os.path.join(root, f))
+    return source_files
 
 
-def find_main_file(c_files):
+def find_main_file(source_files):
     """Find which file contains main()."""
-    for filepath in c_files:
+    for filepath in source_files:
         with open(filepath, 'r') as f:
             content = f.read()
         if 'int main(' in content or 'int main (' in content:
@@ -29,10 +30,13 @@ def find_main_file(c_files):
     return None
 
 
-def compile_files(c_files, binary_name):
-    """Compile all c files together."""
-    print(f"[1/3] Compiling {len(c_files)} file(s)...")
-    cmd = ['gcc', '-g', '-O1', '-o', binary_name] + c_files
+def compile_files(source_files, binary_name):
+    """Compile all source files together."""
+    print(f"[1/3] Compiling {len(source_files)} file(s)...")
+    # Use g++ if any C++ files present, otherwise gcc
+    has_cpp = any(f.endswith(('.cpp', '.cc', '.cxx')) for f in source_files)
+    compiler = 'g++' if has_cpp else 'gcc'
+    cmd = [compiler, '-g', '-O1', '-o', binary_name] + source_files
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
         print(f"Compilation failed:\n{result.stderr}")
@@ -69,55 +73,70 @@ def annotate(cg_file):
 
 
 def main():
-    if len(sys.argv) < 2:
-        print("Usage:")
-        print("  python3 main.py <source.c>         # single file")
-        print("  python3 main.py <directory/>       # all .c files in dir")
-        print("  python3 main.py <annotated> <src>  # manual mode")
-        sys.exit(1)
+    parser = argparse.ArgumentParser(
+        description='Cache Advisor - detect cache inefficiency patterns in C/C++ code'
+    )
+    parser.add_argument('target', help='Source file, directory, or annotated output file')
+    parser.add_argument('source_file', nargs='?', help='Source file (manual mode only)')
+    parser.add_argument('--probe-cache', action='store_true',
+                        help='Measure actual cache sizes using hardware probing (more accurate block sizes)')
 
-    # Manual mode: two arguments, first is annotated file
-    if len(sys.argv) == 3 and not os.path.isdir(sys.argv[1]):
-        annotated_file = sys.argv[1]
-        source_file = sys.argv[2]
+    args = parser.parse_args()
+
+    # Handle --probe-cache flag
+    if args.probe_cache:
+        print("Probing cache sizes (this takes ~30 seconds)...")
+        result = loop_tiler.probe_cache_sizes()
+        if result:
+            l1, l2, l3 = result
+            print(f"Detected: L1={l1}KB, L2={l2}KB, L3={l3}KB")
+            loop_tiler.PROBED_L1_KB = l1
+        else:
+            print("Cache probing failed, using default 32KB.")
+            loop_tiler.PROBED_L1_KB = None
+
+    # Manual mode: target is annotated file, source_file is provided
+    if args.source_file and not os.path.isdir(args.target):
+        annotated_file = args.target
+        source_files = [args.source_file]
         if not os.path.exists(annotated_file):
             print(f"Error: {annotated_file} not found")
             sys.exit(1)
-        if not os.path.exists(source_file):
-            print(f"Error: {source_file} not found")
+        if not os.path.exists(args.source_file):
+            print(f"Error: {args.source_file} not found")
             sys.exit(1)
-        c_files = [source_file]
 
     # Auto mode: single file or directory
     else:
-        target = sys.argv[1]
+        target = args.target
 
         if os.path.isdir(target):
-            c_files = find_c_files(target)
-            if not c_files:
-                print(f"No .c files found in {target}")
+            source_files = find_source_files(target)
+            if not source_files:
+                print(f"No .c or .cpp files found in {target}")
                 sys.exit(1)
-            print(f"Found {len(c_files)} .c file(s): {c_files}")
-            main_file = find_main_file(c_files)
+            print(f"Found {len(source_files)} file(s): {source_files}")
+            main_file = find_main_file(source_files)
             if not main_file:
                 print("Could not find a file with main(). Please specify manually.")
                 sys.exit(1)
             print(f"Main file: {main_file}")
 
-        elif target.endswith('.c'):
-            c_files = [target]
+        elif target.endswith(('.c', '.cpp', '.cc', '.cxx')):
+            source_files = [target]
+
         else:
-            print(f"Error: {target} is not a .c file or directory")
+            print(f"Error: {target} is not a source file or directory")
             sys.exit(1)
 
         binary_name = 'cache_advisor_bin'
-        compile_files(c_files, binary_name)
+        compile_files(source_files, binary_name)
         cg_file = run_cachegrind(binary_name)
         annotated_file = annotate(cg_file)
 
     # Analyze
     hot_lines = parse_annotated_output(annotated_file)
-    analyses = analyze_files(c_files, hot_lines)
+    analyses = analyze_files(source_files, hot_lines)
     findings = detect_patterns(analyses)
     report(findings)
 

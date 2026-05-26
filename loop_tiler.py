@@ -1,8 +1,11 @@
 import math
 import re
 import subprocess
+import os
 
-DEFAULT_L1_SIZE = 32 * 1024  # 32KB
+DEFAULT_L1_SIZE = 32 * 1024  # 32KB fallback
+
+PROBED_L1_KB = None  # set by main.py when --probe-cache is used
 
 TYPE_SIZES = {
     'int': 4, 'float': 4, 'double': 8,
@@ -10,8 +13,60 @@ TYPE_SIZES = {
 }
 
 
-def get_l1_cache_size():
-    """Try to get L1 cache size from system, fall back to default."""
+def probe_cache_sizes():
+    """
+    Compile and run cache_probe to measure actual cache sizes.
+    Returns (l1_kb, l2_kb, l3_kb) or None if failed.
+    """
+    probe_src = os.path.join(os.path.dirname(__file__), 'cache_probe', 'cache_probe.cpp')
+    probe_bin = '/tmp/cache_probe_bin'
+
+    # Compile
+    compile_result = subprocess.run(
+        ['g++', '-O2', '-o', probe_bin, probe_src],
+        capture_output=True, text=True
+    )
+    if compile_result.returncode != 0:
+        print(f"Cache probe compilation failed: {compile_result.stderr}")
+        return None
+
+    # Run
+    try:
+        run_result = subprocess.run(
+            [probe_bin],
+            capture_output=True, text=True,
+            timeout=60
+        )
+    except subprocess.TimeoutExpired:
+        print("Cache probe timed out.")
+        return None
+
+    if run_result.returncode != 0:
+        return None
+
+    # Parse output: "L1=32 L2=256 L3=8192"
+    output = run_result.stdout.strip()
+    try:
+        parts = {}
+        for token in output.split():
+            key, val = token.split('=')
+            parts[key] = int(val)
+        return parts.get('L1', 32), parts.get('L2', 256), parts.get('L3', 8192)
+    except Exception:
+        return None
+
+
+def get_l1_cache_size(probed_kb=None):
+    """Get L1 cache size in bytes."""
+    # Use explicitly passed value first
+    if probed_kb is not None:
+        return probed_kb * 1024
+
+    # Use globally probed value if available
+    if PROBED_L1_KB is not None:
+        return PROBED_L1_KB * 1024
+
+    # Try sysfs
     try:
         path = '/sys/devices/system/cpu/cpu0/cache/index0/size'
         with open(path) as f:
@@ -22,6 +77,7 @@ def get_l1_cache_size():
     except Exception:
         pass
 
+    # Try getconf
     try:
         result = subprocess.run(
             ['getconf', 'LEVEL1_DCACHE_SIZE'],
@@ -107,7 +163,6 @@ def should_suggest_tiling(analysis):
     """
     Suggest tiling when:
     - 2+ nested for loops
-    - loop order is already correct (no mismatch)
     - high DLmr count
     """
     loop_nest = analysis.get('loop_nest', [])
