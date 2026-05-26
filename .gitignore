@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+cachegrind.out.*
+cachegrind_annotated.txt
+annotated*.txt
+cache_advisor_bin
