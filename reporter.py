@@ -40,7 +40,7 @@ def report(findings):
             print(f"  {MAGENTA}{BOLD}Problem:{RESET}")
             print(f"    '{finding['inner_var']}' is the inner loop variable but appears")
             print(f"    in the leftmost index of {CYAN}'{finding['source']}'{RESET}.")
-            print(f"    In C, {dims}D arrays are stored row-major, so the leftmost")
+            print(f"    In C/C++, {dims}D arrays are stored row-major, so the leftmost")
             print(f"    index should change slowest (outer loop).")
             print()
             print(f"  {GREEN}{BOLD}Fix:{RESET}")
@@ -60,7 +60,7 @@ def report(findings):
                     print()
 
             # Tiling suggestion with corrected code for 3+ loops
-            if len(finding['loop_vars']) >= 3 and finding.get('body_lines'):
+            if len(finding['loop_vars']) >= 2 and finding.get('body_lines'):
                 from loop_tiler import (get_l1_cache_size, calculate_block_size,
                                         detect_element_size, generate_tiled_code)
 

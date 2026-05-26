@@ -2,9 +2,19 @@ import re
 import os
 import tree_sitter_c
 from tree_sitter import Language, Parser
+import tree_sitter_cpp
 
 C_LANGUAGE = Language(tree_sitter_c.language())
 parser = Parser(C_LANGUAGE)
+
+CPP_LANGUAGE = Language(tree_sitter_cpp.language())
+cpp_parser = Parser(CPP_LANGUAGE)
+
+def get_parser(filepath):
+    """Return the right parser based on file extension."""
+    if filepath.endswith(('.cpp', '.cc', '.cxx', '.hpp', '.h')):
+        return cpp_parser
+    return parser  # default C parser
 
 
 def get_loop_variable(for_node):
@@ -67,8 +77,14 @@ def get_subscript_indices(subscript_node):
         if node.type == 'subscript_expression':
             extract(node.children[0])
             for child in node.children:
+                # C style: direct identifier
                 if child.type == 'identifier' and child != node.children[0]:
                     indices.append(child.text.decode())
+                # C++ style: subscript_argument_list wrapping the index
+                elif child.type == 'subscript_argument_list':
+                    for subchild in child.children:
+                        if subchild.type == 'identifier':
+                            indices.append(subchild.text.decode())
 
     extract(subscript_node)
     return indices
@@ -242,7 +258,8 @@ def analyze_files(filepaths, hot_lines):
         try:
             with open(filepath, 'r') as f:
                 source = f.read().encode()
-            tree = parser.parse(source)
+            file_parser = get_parser(filepath)
+            tree = file_parser.parse(source)
             file_trees[filepath] = (source, tree)
         except Exception as e:
             print(f"Warning: could not parse {filepath}: {e}")
