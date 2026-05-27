@@ -59,7 +59,7 @@ def report(findings):
                     print(f"  applying the fix.{RESET}")
                     print()
 
-            # Tiling suggestion with corrected code for 2+ loops
+            # Tiling suggestion for 2+ loops
             if len(finding['loop_vars']) >= 2 and finding.get('body_lines'):
                 from loop_tiler import (get_l1_cache_size, calculate_block_size,
                                         detect_element_size, generate_tiled_code)
@@ -79,7 +79,6 @@ def report(findings):
                 l1_is_default = loop_tiler.PROBED_L1_KB is None
                 block_size = calculate_block_size(l1_size, num_arrays, element_size)
 
-                # Fix body lines to use corrected index order
                 corrected_body = []
                 for bl in finding['body_lines']:
                     corrected = bl.replace(finding['source'], fixed)
@@ -99,7 +98,6 @@ def report(findings):
                     print(f"    {CYAN}{line}{RESET}")
                 print()
 
-                # Transparency notes
                 if l1_is_default:
                     print(f"  {DIM}Note: Block size calculated assuming L1=32KB (default).")
                     print(f"  Run with --probe-cache for hardware-measured accuracy.{RESET}")
@@ -137,6 +135,13 @@ def report(findings):
             print(f"    Accessing only {CYAN}'{finding['field_name']}'{RESET} loads the entire")
             print(f"    struct into cache, wasting most of it.")
             print()
+
+            if finding.get('size_is_approximate'):
+                print(f"  {DIM}Note: Struct size is approximate — some field")
+                print(f"  types could not be resolved (e.g. typedefs,")
+                print(f"  nested structs). Actual size may differ.{RESET}")
+                print()
+
             print(f"  {GREEN}{BOLD}Fix:{RESET}")
             print(f"    Extract {CYAN}'{finding['field_name']}'{RESET} into its own array:")
             print(f"    {GREEN}int {finding['field_name']}s[<size>];{RESET}")
@@ -162,7 +167,6 @@ def report(findings):
                 print(f"    {CYAN}{line}{RESET}")
             print()
 
-            # Transparency notes
             if finding.get('l1_is_default'):
                 print(f"  {DIM}Note: Block size calculated assuming L1=32KB (default).")
                 print(f"  Run with --probe-cache for hardware-measured accuracy.{RESET}")

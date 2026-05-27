@@ -1,7 +1,7 @@
 import re
 from loop_tiler import (get_l1_cache_size, calculate_block_size,
                         detect_element_size, generate_tiled_code,
-                        should_suggest_tiling, probe_cache_sizes)
+                        should_suggest_tiling)
 
 
 def get_cache_line_size():
@@ -11,7 +11,7 @@ def get_cache_line_size():
         with open(path) as f:
             return int(f.read().strip())
     except Exception:
-        return 64  # default
+        return 64
 
 
 CACHE_LINE_SIZE = get_cache_line_size()
@@ -97,7 +97,8 @@ def detect_struct_stride(analysis):
         'array_name': struct_info['array_name'],
         'field_name': struct_info['field_name'],
         'array_type': struct_info['array_type'],
-        'struct_size': struct_info['struct_size']
+        'struct_size': struct_info['struct_size'],
+        'size_is_approximate': struct_info.get('size_is_approximate', False)
     }
 
 
@@ -128,7 +129,6 @@ def detect_loop_tiling(analysis):
     # Detect if element size is a default guess
     element_size_is_default = False
     if element_size == 4:
-        # Check if we actually found an int declaration
         found_explicit = False
         for name in array_names:
             pattern = rf'(\w+)\s+{re.escape(name)}\s*[\[\(]'
@@ -143,7 +143,6 @@ def detect_loop_tiling(analysis):
     l1_size = get_l1_cache_size()
     l1_is_default = loop_tiler.PROBED_L1_KB is None
     block_size = calculate_block_size(l1_size, num_arrays, element_size)
-
     tiled_code = generate_tiled_code(loop_nest, body_lines, block_size)
 
     return {

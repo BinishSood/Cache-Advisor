@@ -100,19 +100,23 @@ def calculate_block_size(l1_size, num_arrays, element_size):
 def detect_element_size(source_code, array_names):
     """
     Detect element type of arrays from source code.
+    Uses the largest detected type for conservative block size calculation.
     Returns element size in bytes.
     """
-    # Use override if set
     if OVERRIDE_ELEMENT_SIZE is not None:
         return OVERRIDE_ELEMENT_SIZE
 
+    sizes = []
     for name in array_names:
         pattern = rf'(\w+)\s+{re.escape(name)}\s*[\[\(]'
         match = re.search(pattern, source_code)
         if match:
             type_name = match.group(1)
             if type_name in TYPE_SIZES:
-                return TYPE_SIZES[type_name]
+                sizes.append(TYPE_SIZES[type_name])
+
+    if sizes:
+        return max(sizes)  # use largest for conservative block size
     return 4  # default to int
 
 

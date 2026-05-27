@@ -1,8 +1,8 @@
 import re
 import os
 import tree_sitter_c
-from tree_sitter import Language, Parser
 import tree_sitter_cpp
+from tree_sitter import Language, Parser
 
 C_LANGUAGE = Language(tree_sitter_c.language())
 parser = Parser(C_LANGUAGE)
@@ -10,11 +10,12 @@ parser = Parser(C_LANGUAGE)
 CPP_LANGUAGE = Language(tree_sitter_cpp.language())
 cpp_parser = Parser(CPP_LANGUAGE)
 
+
 def get_parser(filepath):
     """Return the right parser based on file extension."""
     if filepath.endswith(('.cpp', '.cc', '.cxx', '.hpp', '.h')):
         return cpp_parser
-    return parser  # default C parser
+    return parser
 
 
 def get_loop_variable(for_node):
@@ -80,7 +81,7 @@ def get_subscript_indices(subscript_node):
                 # C style: direct identifier
                 if child.type == 'identifier' and child != node.children[0]:
                     indices.append(child.text.decode())
-                # C++ style: subscript_argument_list wrapping the index
+                # C++ style: subscript_argument_list
                 elif child.type == 'subscript_argument_list':
                     for subchild in child.children:
                         if subchild.type == 'identifier':
@@ -133,28 +134,46 @@ def find_field_access_on_line(root_node, target_line):
 
 
 def estimate_struct_size(struct_node):
+    """
+    Estimate struct size by summing field sizes.
+    Returns (size, is_approximate) tuple.
+    is_approximate is True if any field type was unrecognized.
+    """
     type_sizes = {
         'char': 1, 'short': 2, 'int': 4,
         'long': 8, 'float': 4, 'double': 8,
     }
     total = 0
+    has_unknown = False
+
     for child in struct_node.children:
         if child.type == 'field_declaration_list':
             for field in child.children:
                 if field.type == 'field_declaration':
                     field_text = field.text.decode()
                     array_match = re.search(r'\[(\d+)\]', field_text)
+                    found = False
                     for type_name, size in type_sizes.items():
                         if type_name in field_text:
                             if array_match:
                                 total += size * int(array_match.group(1))
                             else:
                                 total += size
+                            found = True
                             break
-    return total if total > 0 else None
+                    if not found:
+                        has_unknown = True
+
+    if total == 0:
+        return None, True
+    return total, has_unknown
 
 
 def find_struct_size(root_node, struct_name):
+    """
+    Find a struct definition by name and estimate its size.
+    Returns (size, is_approximate) or None.
+    """
     def walk(node):
         if node.type == 'type_definition':
             type_text = node.text.decode()
@@ -191,7 +210,6 @@ def find_array_type(root_node, array_name):
 def extract_loop_info_from_node(for_node):
     """
     Extract (variable, start, bound, comparator, step) from a for_statement node.
-    e.g. for (int i = 1; i <= N; i++) -> ('i', '1', 'N', '<=', '1')
     """
     var = None
     start = '0'
@@ -213,7 +231,7 @@ def extract_loop_info_from_node(for_node):
             for c in children:
                 if c.type in ('<', '<=', '>', '>='):
                     comparator = c.type
-                elif c.type not in ('identifier',) or var and c.text.decode() != var:
+                elif c.type not in ('identifier',) or (var and c.text.decode() != var):
                     bound = c.text.decode()
 
         elif child.type == 'update_expression':
@@ -221,7 +239,11 @@ def extract_loop_info_from_node(for_node):
 
     return var, start, bound, comparator, step
 
+
 def extract_loop_nest(root_node, target_line):
+    """
+    Extract full loop nest information for tiling.
+    """
     loops = get_enclosing_loops(root_node, target_line)
     for_loops = [l for l in loops if l.type == 'for_statement']
 
@@ -295,7 +317,6 @@ def analyze_files(filepaths, hot_lines):
         loop_vars = [get_loop_variable(l) for l in loops
                      if l.type == 'for_statement']
 
-        # Extract loop nest info for tiling
         loop_nest, body_lines = extract_loop_nest(root, line)
 
         # Check for array[index].field pattern
@@ -304,8 +325,11 @@ def analyze_files(filepaths, hot_lines):
             for array_name, index, field_name in field_accesses:
                 array_type = find_array_type(root, array_name)
                 struct_size = None
+                size_is_approximate = False
                 if array_type:
-                    struct_size = find_struct_size(root, array_type)
+                    result = find_struct_size(root, array_type)
+                    if result:
+                        struct_size, size_is_approximate = result
 
                 results.append({
                     'file': matched_filepath,
@@ -320,7 +344,8 @@ def analyze_files(filepaths, hot_lines):
                         'array_name': array_name,
                         'field_name': field_name,
                         'array_type': array_type,
-                        'struct_size': struct_size
+                        'struct_size': struct_size,
+                        'size_is_approximate': size_is_approximate
                     },
                     'loop_nest': loop_nest,
                     'body_lines': body_lines
