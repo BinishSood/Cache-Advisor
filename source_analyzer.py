@@ -300,6 +300,7 @@ def analyze_files(filepaths, hot_lines):
                 break
 
         if matched_filepath is None or matched_filepath not in file_trees:
+            print(f"Warning: hot line in {hot_file} but source not provided — skipping")
             continue
 
         source, tree = file_trees[matched_filepath]
