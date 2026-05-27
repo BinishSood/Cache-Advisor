@@ -3,7 +3,16 @@ from loop_tiler import (get_l1_cache_size, calculate_block_size,
                         detect_element_size, generate_tiled_code,
                         should_suggest_tiling)
 
-CACHE_LINE_SIZE = 64
+def get_cache_line_size():
+    """Try to detect cache line size from system."""
+    try:
+        path = '/sys/devices/system/cpu/cpu0/cache/index0/coherency_line_size'
+        with open(path) as f:
+            return int(f.read().strip())
+    except Exception:
+        return 64  # default
+
+CACHE_LINE_SIZE = get_cache_line_size()
 
 
 def detect_loop_order_mismatch(analysis):
