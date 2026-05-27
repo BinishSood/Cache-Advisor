@@ -59,10 +59,11 @@ def report(findings):
                     print(f"  applying the fix.{RESET}")
                     print()
 
-            # Tiling suggestion with corrected code for 3+ loops
+            # Tiling suggestion with corrected code for 2+ loops
             if len(finding['loop_vars']) >= 2 and finding.get('body_lines'):
                 from loop_tiler import (get_l1_cache_size, calculate_block_size,
                                         detect_element_size, generate_tiled_code)
+                import loop_tiler
 
                 source_code = ''
                 try:
@@ -75,18 +76,18 @@ def report(findings):
                 num_arrays = max(len(array_names), 1)
                 element_size = detect_element_size(source_code, array_names)
                 l1_size = get_l1_cache_size()
+                l1_is_default = loop_tiler.PROBED_L1_KB is None
                 block_size = calculate_block_size(l1_size, num_arrays, element_size)
 
-                # Use actual loop bounds from analysis, not hardcoded 'N'
-                loop_nest = finding.get('loop_nest', [])
-                if not loop_nest:
-                    loop_nest = [(var, '0', 'N', '<', '1') for var in finding['loop_vars']]
-
-                # Fix body lines to use corrected index order before tiling
+                # Fix body lines to use corrected index order
                 corrected_body = []
                 for bl in finding['body_lines']:
                     corrected = bl.replace(finding['source'], fixed)
                     corrected_body.append(corrected)
+
+                loop_nest = finding.get('loop_nest', [])
+                if not loop_nest:
+                    loop_nest = [(var, '0', 'N', '<', '1') for var in finding['loop_vars']]
 
                 tiled_code = generate_tiled_code(loop_nest, corrected_body, block_size)
 
@@ -97,6 +98,12 @@ def report(findings):
                 for line in tiled_code.split('\n'):
                     print(f"    {CYAN}{line}{RESET}")
                 print()
+
+                # Transparency notes
+                if l1_is_default:
+                    print(f"  {DIM}Note: Block size calculated assuming L1=32KB (default).")
+                    print(f"  Run with --probe-cache for hardware-measured accuracy.{RESET}")
+                    print()
 
             print(f"{DIM}{'='*60}{RESET}\n")
 
@@ -154,6 +161,19 @@ def report(findings):
             for line in finding['tiled_code'].split('\n'):
                 print(f"    {CYAN}{line}{RESET}")
             print()
+
+            # Transparency notes
+            if finding.get('l1_is_default'):
+                print(f"  {DIM}Note: Block size calculated assuming L1=32KB (default).")
+                print(f"  Run with --probe-cache for hardware-measured accuracy.{RESET}")
+                print()
+            if finding.get('element_size_is_default'):
+                print(f"  {DIM}Note: Could not detect array element type.")
+                print(f"  Block size assumes int (4 bytes). If your array uses")
+                print(f"  a larger type like double (8 bytes), the block size")
+                print(f"  may be too large. Use --element-size 8 to override.{RESET}")
+                print()
+
             print(f"{DIM}{'='*60}{RESET}\n")
 
 

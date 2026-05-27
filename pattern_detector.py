@@ -1,7 +1,8 @@
 import re
 from loop_tiler import (get_l1_cache_size, calculate_block_size,
                         detect_element_size, generate_tiled_code,
-                        should_suggest_tiling)
+                        should_suggest_tiling, probe_cache_sizes)
+
 
 def get_cache_line_size():
     """Try to detect cache line size from system."""
@@ -11,6 +12,7 @@ def get_cache_line_size():
             return int(f.read().strip())
     except Exception:
         return 64  # default
+
 
 CACHE_LINE_SIZE = get_cache_line_size()
 
@@ -49,7 +51,8 @@ def detect_loop_order_mismatch(analysis):
             'outer_var': outer_var,
             'indices': indices,
             'loop_vars': loop_vars,
-            'body_lines': analysis.get('body_lines', [])
+            'body_lines': analysis.get('body_lines', []),
+            'loop_nest': analysis.get('loop_nest', [])
         }
 
     return None
@@ -121,7 +124,24 @@ def detect_loop_tiling(analysis):
 
     num_arrays = max(len(array_names), 1)
     element_size = detect_element_size(source_code, array_names)
+
+    # Detect if element size is a default guess
+    element_size_is_default = False
+    if element_size == 4:
+        # Check if we actually found an int declaration
+        found_explicit = False
+        for name in array_names:
+            pattern = rf'(\w+)\s+{re.escape(name)}\s*[\[\(]'
+            match = re.search(pattern, source_code)
+            if match and match.group(1) in ('int', 'float'):
+                found_explicit = True
+                break
+        if not found_explicit:
+            element_size_is_default = True
+
+    import loop_tiler
     l1_size = get_l1_cache_size()
+    l1_is_default = loop_tiler.PROBED_L1_KB is None
     block_size = calculate_block_size(l1_size, num_arrays, element_size)
 
     tiled_code = generate_tiled_code(loop_nest, body_lines, block_size)
@@ -136,6 +156,9 @@ def detect_loop_tiling(analysis):
         'loop_nest': loop_nest,
         'block_size': block_size,
         'l1_size': l1_size,
+        'l1_is_default': l1_is_default,
+        'element_size': element_size,
+        'element_size_is_default': element_size_is_default,
         'tiled_code': tiled_code,
         'body_lines': body_lines
     }
@@ -145,7 +168,6 @@ def detect_patterns(analyses):
     findings = []
     seen_lines = set()
 
-    # Group analyses by line
     from collections import defaultdict
     by_line = defaultdict(list)
     for analysis in analyses:
@@ -156,7 +178,7 @@ def detect_patterns(analyses):
         if line_key in seen_lines:
             continue
 
-        # Check all accesses on this line for loop order mismatch first
+        # Pattern 1: loop order mismatch
         mismatch_found = False
         for analysis in line_analyses:
             result = detect_loop_order_mismatch(analysis)
@@ -169,7 +191,7 @@ def detect_patterns(analyses):
         if mismatch_found:
             continue
 
-        # Then pointer chasing
+        # Pattern 2: pointer chasing
         chase_found = False
         for analysis in line_analyses:
             result = detect_pointer_chasing(analysis)
@@ -182,7 +204,7 @@ def detect_patterns(analyses):
         if chase_found:
             continue
 
-        # Then struct stride
+        # Pattern 3: struct stride
         struct_found = False
         for analysis in line_analyses:
             result = detect_struct_stride(analysis)
@@ -195,7 +217,7 @@ def detect_patterns(analyses):
         if struct_found:
             continue
 
-        # Finally tiling
+        # Pattern 4: loop tiling
         for analysis in line_analyses:
             result = detect_loop_tiling(analysis)
             if result:

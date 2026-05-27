@@ -6,6 +6,7 @@ import os
 DEFAULT_L1_SIZE = 32 * 1024  # 32KB fallback
 
 PROBED_L1_KB = None  # set by main.py when --probe-cache is used
+OVERRIDE_ELEMENT_SIZE = None  # set by main.py when --element-size is used
 
 TYPE_SIZES = {
     'int': 4, 'float': 4, 'double': 8,
@@ -21,7 +22,6 @@ def probe_cache_sizes():
     probe_src = os.path.join(os.path.dirname(__file__), 'cache_probe', 'cache_probe.cpp')
     probe_bin = '/tmp/cache_probe_bin'
 
-    # Compile
     compile_result = subprocess.run(
         ['g++', '-O2', '-o', probe_bin, probe_src],
         capture_output=True, text=True
@@ -30,7 +30,6 @@ def probe_cache_sizes():
         print(f"Cache probe compilation failed: {compile_result.stderr}")
         return None
 
-    # Run
     try:
         run_result = subprocess.run(
             [probe_bin],
@@ -44,7 +43,6 @@ def probe_cache_sizes():
     if run_result.returncode != 0:
         return None
 
-    # Parse output: "L1=32 L2=256 L3=8192"
     output = run_result.stdout.strip()
     try:
         parts = {}
@@ -58,15 +56,12 @@ def probe_cache_sizes():
 
 def get_l1_cache_size(probed_kb=None):
     """Get L1 cache size in bytes."""
-    # Use explicitly passed value first
     if probed_kb is not None:
         return probed_kb * 1024
 
-    # Use globally probed value if available
     if PROBED_L1_KB is not None:
         return PROBED_L1_KB * 1024
 
-    # Try sysfs
     try:
         path = '/sys/devices/system/cpu/cpu0/cache/index0/size'
         with open(path) as f:
@@ -77,7 +72,6 @@ def get_l1_cache_size(probed_kb=None):
     except Exception:
         pass
 
-    # Try getconf
     try:
         result = subprocess.run(
             ['getconf', 'LEVEL1_DCACHE_SIZE'],
@@ -108,6 +102,10 @@ def detect_element_size(source_code, array_names):
     Detect element type of arrays from source code.
     Returns element size in bytes.
     """
+    # Use override if set
+    if OVERRIDE_ELEMENT_SIZE is not None:
+        return OVERRIDE_ELEMENT_SIZE
+
     for name in array_names:
         pattern = rf'(\w+)\s+{re.escape(name)}\s*[\[\(]'
         match = re.search(pattern, source_code)
@@ -133,12 +131,10 @@ def generate_tiled_code(loop_nest, body_lines, block_size):
     lines.append(f'#define BLOCK {block_size}')
     lines.append('')
 
-    # Outer blocking loops - use actual start value
     for level, (var, start, bound, comparator, step) in enumerate(loop_nest):
         lines.append(indent * level +
                      f'for (int {var} = {start}; {var} {comparator} {bound}; {var} += BLOCK)')
 
-    # Inner loops
     for level, (var, start, bound, comparator, step) in enumerate(loop_nest):
         bvar = block_vars[level]
         lines.append(indent * (n + level) +
@@ -146,7 +142,6 @@ def generate_tiled_code(loop_nest, body_lines, block_size):
                      f'{bvar} < {var} + BLOCK && {bvar} {comparator} {bound}; '
                      f'{bvar}++)')
 
-    # Body with loop vars replaced by block vars
     for body_line in body_lines:
         renamed = body_line
         for (var, _, _, _, _), bvar in zip(loop_nest, block_vars):
@@ -157,11 +152,7 @@ def generate_tiled_code(loop_nest, body_lines, block_size):
 
 
 def should_suggest_tiling(analysis):
-    """
-    Suggest tiling when:
-    - 2+ nested for loops
-    - high DLmr count
-    """
+    """Suggest tiling when 2+ nested for loops exist."""
     loop_nest = analysis.get('loop_nest', [])
     if len(loop_nest) < 2:
         return False

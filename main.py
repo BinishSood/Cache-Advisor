@@ -81,6 +81,8 @@ def main():
                         help='Measure actual cache sizes using hardware probing')
     parser.add_argument('--threshold', type=float, default=0.01,
                         help='Minimum fraction of total LLC misses to flag a line (default: 0.01 = 1%%)')
+    parser.add_argument('--element-size', type=int, default=None,
+                        help='Override array element size in bytes (e.g. 8 for double, 4 for int)')
 
     args = parser.parse_args()
 
@@ -95,6 +97,12 @@ def main():
         else:
             print("Cache probing failed, using default 32KB.")
             loop_tiler.PROBED_L1_KB = None
+
+    # Handle --element-size override
+    if args.element_size:
+        loop_tiler.OVERRIDE_ELEMENT_SIZE = args.element_size
+    else:
+        loop_tiler.OVERRIDE_ELEMENT_SIZE = None
 
     # Manual mode: target is annotated file, source_file is provided
     if args.source_file and not os.path.isdir(args.target):
