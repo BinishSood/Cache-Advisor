@@ -121,38 +121,35 @@ def detect_element_size(source_code, array_names):
 def generate_tiled_code(loop_nest, body_lines, block_size):
     """
     Generate tiled version of a loop nest.
-    loop_nest: [(var, bound, step), ...]
-    body_lines: lines of code in innermost loop body
-    block_size: the tile size to use
+    loop_nest: [(var, start, bound, comparator, step), ...]
     """
     indent = '    '
     lines = []
     n = len(loop_nest)
 
-    # Generate block variable names: i->ii, j->jj, k->kk
-    block_vars = [var + var for var, _, _ in loop_nest]
+    block_vars = [var + var for var, _, _, _, _ in loop_nest]
 
     lines.append(f'/* Tiled version - block size: {block_size} */')
     lines.append(f'#define BLOCK {block_size}')
     lines.append('')
 
-    # Outer blocking loops
-    for level, (var, bound, step) in enumerate(loop_nest):
+    # Outer blocking loops - use actual start value
+    for level, (var, start, bound, comparator, step) in enumerate(loop_nest):
         lines.append(indent * level +
-                     f'for (int {var} = 0; {var} < {bound}; {var} += BLOCK)')
+                     f'for (int {var} = {start}; {var} {comparator} {bound}; {var} += BLOCK)')
 
-    # Inner loops with block variables
-    for level, (var, bound, step) in enumerate(loop_nest):
+    # Inner loops
+    for level, (var, start, bound, comparator, step) in enumerate(loop_nest):
         bvar = block_vars[level]
         lines.append(indent * (n + level) +
                      f'for (int {bvar} = {var}; '
-                     f'{bvar} < {var} + BLOCK && {bvar} < {bound}; '
+                     f'{bvar} < {var} + BLOCK && {bvar} {comparator} {bound}; '
                      f'{bvar}++)')
 
     # Body with loop vars replaced by block vars
     for body_line in body_lines:
         renamed = body_line
-        for var, bvar in zip([v for v, _, _ in loop_nest], block_vars):
+        for (var, _, _, _, _), bvar in zip(loop_nest, block_vars):
             renamed = re.sub(rf'\b{var}\b', bvar, renamed)
         lines.append(indent * (2 * n) + renamed.strip())
 

@@ -190,49 +190,47 @@ def find_array_type(root_node, array_name):
 
 def extract_loop_info_from_node(for_node):
     """
-    Extract (variable, upper_bound, step) from a for_statement node.
+    Extract (variable, start, bound, comparator, step) from a for_statement node.
+    e.g. for (int i = 1; i <= N; i++) -> ('i', '1', 'N', '<=', '1')
     """
     var = None
+    start = '0'
     bound = None
+    comparator = '<'
     step = '1'
 
     for child in for_node.children:
         if child.type == 'declaration':
             for sub in child.children:
                 if sub.type == 'init_declarator':
-                    for token in sub.children:
-                        if token.type == 'identifier':
-                            var = token.text.decode()
-                            break
+                    tokens = [t for t in sub.children if t.type != '=']
+                    if len(tokens) >= 2:
+                        var = tokens[0].text.decode()
+                        start = tokens[1].text.decode()
 
         elif child.type == 'binary_expression':
-            children = [c for c in child.children
-                        if c.type not in ('<', '<=', '>', '>=')]
-            if len(children) >= 2:
-                bound = children[1].text.decode()
+            children = [c for c in child.children]
+            for c in children:
+                if c.type in ('<', '<=', '>', '>='):
+                    comparator = c.type
+                elif c.type not in ('identifier',) or var and c.text.decode() != var:
+                    bound = c.text.decode()
 
         elif child.type == 'update_expression':
             step = '1'
 
-    return var, bound, step
-
+    return var, start, bound, comparator, step
 
 def extract_loop_nest(root_node, target_line):
-    """
-    Extract full loop nest information for tiling.
-    Returns (loop_info, body_lines) where loop_info is
-    list of (var, bound, step) for each enclosing for loop.
-    """
     loops = get_enclosing_loops(root_node, target_line)
     for_loops = [l for l in loops if l.type == 'for_statement']
 
     loop_info = []
     for loop in for_loops:
-        var, bound, step = extract_loop_info_from_node(loop)
+        var, start, bound, comparator, step = extract_loop_info_from_node(loop)
         if var and bound:
-            loop_info.append((var, bound, step))
+            loop_info.append((var, start, bound, comparator, step))
 
-    # Get body of innermost loop
     body_lines = []
     if for_loops:
         innermost = for_loops[-1]

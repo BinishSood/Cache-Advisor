@@ -80,7 +80,7 @@ def report(findings):
                 # Use actual loop bounds from analysis, not hardcoded 'N'
                 loop_nest = finding.get('loop_nest', [])
                 if not loop_nest:
-                    loop_nest = [(var, 'N', '1') for var in finding['loop_vars']]
+                    loop_nest = [(var, '0', 'N', '<', '1') for var in finding['loop_vars']]
 
                 # Fix body lines to use corrected index order before tiling
                 corrected_body = []
