@@ -33,7 +33,6 @@ def find_main_file(source_files):
 def compile_files(source_files, binary_name):
     """Compile all source files together."""
     print(f"[1/3] Compiling {len(source_files)} file(s)...")
-    # Use g++ if any C++ files present, otherwise gcc
     has_cpp = any(f.endswith(('.cpp', '.cc', '.cxx')) for f in source_files)
     compiler = 'g++' if has_cpp else 'gcc'
     cmd = [compiler, '-g', '-O1', '-o', binary_name] + source_files
@@ -79,7 +78,9 @@ def main():
     parser.add_argument('target', help='Source file, directory, or annotated output file')
     parser.add_argument('source_file', nargs='?', help='Source file (manual mode only)')
     parser.add_argument('--probe-cache', action='store_true',
-                        help='Measure actual cache sizes using hardware probing (more accurate block sizes)')
+                        help='Measure actual cache sizes using hardware probing')
+    parser.add_argument('--threshold', type=float, default=0.01,
+                        help='Minimum fraction of total LLC misses to flag a line (default: 0.01 = 1%%)')
 
     args = parser.parse_args()
 
@@ -135,7 +136,7 @@ def main():
         annotated_file = annotate(cg_file)
 
     # Analyze
-    hot_lines = parse_annotated_output(annotated_file)
+    hot_lines = parse_annotated_output(annotated_file, threshold=args.threshold)
     analyses = analyze_files(source_files, hot_lines)
     findings = detect_patterns(analyses)
     report(findings)

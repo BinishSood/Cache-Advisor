@@ -1,7 +1,7 @@
 import re
 import sys
 
-def parse_annotated_output(filepath):
+def parse_annotated_output(filepath, threshold=0.01):
     hot_lines = []
     current_file = None
     in_source_section = False
@@ -75,9 +75,9 @@ def parse_annotated_output(filepath):
     # Calculate total dlmr across all lines
     total_dlmr = sum(h['dlmr'] for h in hot_lines)
 
-    # Only keep lines responsible for more than 1% of total misses
+    # Only keep lines above threshold
     if total_dlmr > 0:
-        hot_lines = [h for h in hot_lines if h['dlmr'] / total_dlmr > 0.01]
+        hot_lines = [h for h in hot_lines if h['dlmr'] / total_dlmr > threshold]
 
     return hot_lines
 
