@@ -59,10 +59,11 @@ def detect_loop_order_mismatch(analysis):
 
 
 def detect_pointer_chasing(analysis):
-    if analysis['pointer_chase'] is None:
+    pointer_chases = analysis.get('pointer_chases', [])
+    if not pointer_chases and analysis.get('pointer_chase'):
+        pointer_chases = [analysis['pointer_chase']]
+    if not pointer_chases:
         return None
-
-    var_name, field_name = analysis['pointer_chase']
 
     return {
         'pattern': 'pointer_chasing',
@@ -70,8 +71,9 @@ def detect_pointer_chasing(analysis):
         'line': analysis['line'],
         'dlmr': analysis['dlmr'],
         'd1mr': analysis['d1mr'],
-        'var_name': var_name,
-        'field_name': field_name
+        'var_name': pointer_chases[0][0],
+        'field_name': pointer_chases[0][1],
+        'all_chases': pointer_chases
     }
 
 

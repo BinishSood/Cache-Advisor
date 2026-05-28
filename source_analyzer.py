@@ -20,12 +20,18 @@ def get_parser(filepath):
 
 def get_loop_variable(for_node):
     for child in for_node.children:
+        # Style 1: for (int i = 0; ...) — declaration in init
         if child.type == 'declaration':
             for subchild in child.children:
                 if subchild.type == 'init_declarator':
                     for token in subchild.children:
                         if token.type == 'identifier':
                             return token.text.decode()
+        # Style 2: for (i = 0; ...) — assignment in init
+        elif child.type == 'assignment_expression':
+            for token in child.children:
+                if token.type == 'identifier':
+                    return token.text.decode()
     return None
 
 
@@ -46,7 +52,10 @@ def get_enclosing_loops(root_node, target_line):
 
 
 def find_pointer_chase(loop_node):
-    def walk(node):
+    def walk(node, depth=0):
+        # Don't recurse into nested loops
+        if depth > 0 and node.type in ('for_statement', 'while_statement'):
+            return None
         if node.type == 'assignment_expression':
             children = [c for c in node.children if c.type != '=']
             if len(children) == 2:
@@ -63,7 +72,7 @@ def find_pointer_chase(loop_node):
                                 obj.text.decode() == left.text.decode()):
                             return (left.text.decode(), field.text.decode())
         for child in node.children:
-            result = walk(child)
+            result = walk(child, depth + 1)
             if result:
                 return result
         return None
@@ -208,9 +217,6 @@ def find_array_type(root_node, array_name):
 
 
 def extract_loop_info_from_node(for_node):
-    """
-    Extract (variable, start, bound, comparator, step) from a for_statement node.
-    """
     var = None
     start = '0'
     bound = None
@@ -226,6 +232,13 @@ def extract_loop_info_from_node(for_node):
                         var = tokens[0].text.decode()
                         start = tokens[1].text.decode()
 
+        # Style 2: for (i = 0; ...) — assignment init
+        elif child.type == 'assignment_expression':
+            tokens = [t for t in child.children if t.type != '=']
+            if len(tokens) >= 2:
+                var = tokens[0].text.decode()
+                start = tokens[1].text.decode()
+
         elif child.type == 'binary_expression':
             children = [c for c in child.children]
             for c in children:
@@ -236,6 +249,13 @@ def extract_loop_info_from_node(for_node):
 
         elif child.type == 'update_expression':
             step = '1'
+
+        # Step: for (int i = 0; i < N; i += 2)
+        elif child.type == 'compound_assignment_expr':
+            tokens = [t for t in child.children
+                      if t.type not in ('+=', '-=', '*=', '/=')]
+            if len(tokens) >= 2:
+                step = tokens[1].text.decode()
 
     return var, start, bound, comparator, step
 
@@ -284,6 +304,14 @@ def analyze_files(filepaths, hot_lines):
         except Exception as e:
             print(f"Warning: could not parse {filepath}: {e}")
 
+    # Build set of hot line numbers per file for quick lookup
+    hot_line_numbers = {}
+    for entry in hot_lines:
+        f = entry['file']
+        if f not in hot_line_numbers:
+            hot_line_numbers[f] = set()
+        hot_line_numbers[f].add(entry['line'])
+
     results = []
 
     for entry in hot_lines:
@@ -308,12 +336,40 @@ def analyze_files(filepaths, hot_lines):
 
         loops = get_enclosing_loops(root, line)
 
-        pointer_chase = None
+        # Get hot lines for this file
+        this_file_hot_lines = hot_line_numbers.get(hot_file, set())
+
+        # Check pointer chasing only for loops that directly contain a hot line
+        # (not counting hot lines inside nested loops)
+        pointer_chases = []
         for loop in loops:
-            result = find_pointer_chase(loop)
-            if result:
-                pointer_chase = result
-                break
+            loop_start = loop.start_point[0] + 1
+            loop_end = loop.end_point[0] + 1
+
+            loop_has_direct_hot_line = False
+            for hot_ln in this_file_hot_lines:
+                if not (loop_start <= hot_ln <= loop_end):
+                    continue
+                # Check it's not inside a nested loop
+                is_in_nested = False
+                for other_loop in loops:
+                    if other_loop == loop:
+                        continue
+                    other_start = other_loop.start_point[0] + 1
+                    other_end = other_loop.end_point[0] + 1
+                    if (other_start <= hot_ln <= other_end and
+                            loop_start <= other_start and
+                            other_end <= loop_end):
+                        is_in_nested = True
+                        break
+                if not is_in_nested:
+                    loop_has_direct_hot_line = True
+                    break
+
+            if loop_has_direct_hot_line:
+                result = find_pointer_chase(loop)
+                if result and result not in pointer_chases:
+                    pointer_chases.append(result)
 
         loop_vars = [get_loop_variable(l) for l in loops
                      if l.type == 'for_statement']
@@ -340,7 +396,8 @@ def analyze_files(filepaths, hot_lines):
                     'loop_vars': loop_vars,
                     'indices': [index],
                     'source': f"{array_name}[{index}].{field_name}",
-                    'pointer_chase': None,
+                    'pointer_chase': pointer_chases[0] if pointer_chases else None,
+                    'pointer_chases': pointer_chases,
                     'struct_info': {
                         'array_name': array_name,
                         'field_name': field_name,
@@ -365,7 +422,8 @@ def analyze_files(filepaths, hot_lines):
                     'loop_vars': loop_vars,
                     'indices': indices,
                     'source': subscript.text.decode(),
-                    'pointer_chase': pointer_chase,
+                    'pointer_chase': pointer_chases[0] if pointer_chases else None,
+                    'pointer_chases': pointer_chases,
                     'struct_info': None,
                     'loop_nest': loop_nest,
                     'body_lines': body_lines
@@ -379,7 +437,8 @@ def analyze_files(filepaths, hot_lines):
                 'loop_vars': loop_vars,
                 'indices': [],
                 'source': None,
-                'pointer_chase': pointer_chase,
+                'pointer_chase': pointer_chases[0] if pointer_chases else None,
+                'pointer_chases': pointer_chases,
                 'struct_info': None,
                 'loop_nest': loop_nest,
                 'body_lines': body_lines

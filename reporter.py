@@ -112,13 +112,17 @@ def report(findings):
             print(f"  {YELLOW}{BOLD}Stats{RESET} : {RED}{finding['dlmr']:,} last-level cache misses{RESET}")
             print()
             print(f"  {MAGENTA}{BOLD}Problem:{RESET}")
-            print(f"    {CYAN}'{finding['var_name']}'{RESET} is updated via {CYAN}'{finding['var_name']}->{finding['field_name']}'{RESET}")
-            print(f"    each iteration. Each node may be at a random memory")
-            print(f"    location, causing a cache miss on every access.")
+            all_chases = finding.get('all_chases',
+                                     [(finding['var_name'], finding['field_name'])])
+            for var_name, field_name in all_chases:
+                print(f"    {CYAN}'{var_name}'{RESET} is updated via "
+                      f"{CYAN}'{var_name}->{field_name}'{RESET}")
+            print(f"    each iteration. Each pointer may point to a random")
+            print(f"    memory location, causing cache misses on every access.")
             print()
             print(f"  {GREEN}{BOLD}Fix:{RESET}")
             print(f"    If traversal is the primary operation, consider")
-            print(f"    replacing the linked list with an array. Sequential")
+            print(f"    replacing linked structures with arrays. Sequential")
             print(f"    array access causes significantly fewer cache misses.")
             print(f"{DIM}{'='*60}{RESET}\n")
 
