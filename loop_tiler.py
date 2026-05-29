@@ -121,15 +121,12 @@ def detect_element_size(source_code, array_names):
 
 
 def generate_tiled_code(loop_nest, body_lines, block_size):
-    """
-    Generate tiled version of a loop nest.
-    loop_nest: [(var, start, bound, comparator, step), ...]
-    """
     indent = '    '
     lines = []
     n = len(loop_nest)
 
-    block_vars = [var + var for var, _, _, _, _ in loop_nest]
+    # Use a prefix that avoids colliding with existing variables
+    block_vars = [f"_b{var}" for var, _, _, _, _ in loop_nest]
 
     lines.append(f'/* Tiled version - block size: {block_size} */')
     lines.append(f'#define BLOCK {block_size}')
@@ -146,11 +143,18 @@ def generate_tiled_code(loop_nest, body_lines, block_size):
                      f'{bvar} < {var} + BLOCK && {bvar} {comparator} {bound}; '
                      f'{bvar}++)')
 
+    # Build a single-pass substitution map to avoid chained renames
+    rename_map = {var: bvar for (var, _, _, _, _), bvar in zip(loop_nest, block_vars)}
+
+    def rename_vars(line):
+        # Replace all loop vars in one pass using a single regex
+        pattern = re.compile(
+            r'\b(' + '|'.join(re.escape(v) for v in rename_map) + r')\b'
+        )
+        return pattern.sub(lambda m: rename_map[m.group(0)], line)
+
     for body_line in body_lines:
-        renamed = body_line
-        for (var, _, _, _, _), bvar in zip(loop_nest, block_vars):
-            renamed = re.sub(rf'\b{var}\b', bvar, renamed)
-        lines.append(indent * (2 * n) + renamed.strip())
+        lines.append(indent * (2 * n) + rename_vars(body_line).strip())
 
     return '\n'.join(lines)
 
@@ -174,53 +178,50 @@ def resolve_bound(bound_str, source_code):
 
 
 def should_suggest_tiling(analysis):
-    """
-    Suggest tiling when:
-    - 2+ nested for loops exist
-    - estimated working set exceeds L1 cache size
-    """
     loop_nest = analysis.get('loop_nest', [])
     if len(loop_nest) < 2:
         return False
 
-    # Read source to resolve bounds and detect element size
     source_code = ''
     try:
         with open(analysis['file'], 'r') as f:
             source_code = f.read()
     except Exception:
-        return True  # can't tell, suggest anyway
+        return True
 
-    # Get array names and element size
     array_names = []
     if analysis.get('source'):
         array_names = re.findall(r'(\w+)\[', analysis['source'])
 
     num_arrays = max(len(array_names), 1)
-    element_size = detect_element_size(source_code, array_names)
-    l1_size = get_l1_cache_size()
-    num_loops = len(loop_nest)
 
-    # Try to resolve loop bounds to actual numbers
+    # Use AST-detected sizes if available, fall back to regex
+    array_element_sizes = analysis.get('array_element_sizes', {})
+    if array_element_sizes:
+        element_size = max(array_element_sizes.values())
+    else:
+        element_size = detect_element_size(source_code, array_names)
+
+    l1_size = get_l1_cache_size()
+
+    # Use number of array dimensions (indices), not number of loops
+    num_dims = len(analysis.get('indices', []))
+    if num_dims == 0:
+        num_dims = len(loop_nest)
+
     bound_value = None
     for var, start, bound, comparator, step in loop_nest:
-        # Try direct integer first
         try:
             bound_value = int(bound)
             break
         except ValueError:
-            # Try resolving from source code
             resolved = resolve_bound(bound, source_code)
             if resolved:
                 bound_value = resolved
                 break
 
     if bound_value is None:
-        # Can't determine working set — suggest anyway
-        # Reporter shows L1 size so user can judge
         return True
 
-    # Working set = num_arrays * bound^num_loops * element_size
-    # e.g. 3 arrays, N=512, 3 loops, double: 3 * 512^3 * 8
-    working_set = num_arrays * (bound_value ** num_loops) * element_size
+    working_set = num_arrays * (bound_value ** num_dims) * element_size
     return working_set > l1_size

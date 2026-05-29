@@ -114,6 +114,47 @@ def find_subscript_on_line(root_node, target_line):
     walk(root_node)
     return results
 
+def get_array_element_size(root_node, array_name):
+    """
+    Use tree-sitter AST to find the element type and size of an array.
+    Returns size in bytes, or None if not determinable.
+    """
+    type_sizes = {
+        'char': 1, 'short': 2, 'int': 4,
+        'long': 8, 'float': 4, 'double': 8,
+    }
+
+    def contains_name(node, name):
+        """Check if a node subtree contains the array name as an identifier."""
+        if node.type == 'identifier' and node.text.decode() == name:
+            return True
+        for child in node.children:
+            if contains_name(child, name):
+                return True
+        return False
+
+    def walk(node):
+        if node.type == 'declaration':
+            # Find the type specifier
+            type_name = None
+            for child in node.children:
+                if child.type == 'primitive_type':
+                    type_name = child.text.decode().strip()
+                    break
+
+            if type_name and type_name in type_sizes:
+                # Check if the array name appears anywhere in this declaration
+                if contains_name(node, array_name):
+                    return type_sizes[type_name]
+
+        for child in node.children:
+            result = walk(child)
+            if result is not None:
+                return result
+        return None
+
+    return walk(root_node)
+
 
 def find_field_access_on_line(root_node, target_line):
     results = []
@@ -240,12 +281,22 @@ def extract_loop_info_from_node(for_node):
                 start = tokens[1].text.decode()
 
         elif child.type == 'binary_expression':
-            children = [c for c in child.children]
-            for c in children:
-                if c.type in ('<', '<=', '>', '>='):
-                    comparator = c.type
-                elif c.type not in ('identifier',) or (var and c.text.decode() != var):
-                    bound = c.text.decode()
+            children = list(child.children)
+            # Find comparator token
+            comparator_token = next(
+                (c for c in children if c.type in ('<', '<=', '>', '>=')), None
+            )
+            if comparator_token:
+                comparator = comparator_token.type
+                operands = [c for c in children if c.type not in ('<', '<=', '>', '>=')]
+                if len(operands) == 2:
+                    left, right = operands
+                    # The bound is whichever operand is NOT the loop variable
+                    for operand in (left, right):
+                        if operand.type != 'identifier' or operand.text.decode() != var:
+                            bound = operand.text.decode()
+                            break
+                            bound = c.text.decode()
 
         elif child.type == 'update_expression':
             step = '1'
@@ -340,7 +391,6 @@ def analyze_files(filepaths, hot_lines):
         this_file_hot_lines = hot_line_numbers.get(hot_file, set())
 
         # Check pointer chasing only for loops that directly contain a hot line
-        # (not counting hot lines inside nested loops)
         pointer_chases = []
         for loop in loops:
             loop_start = loop.start_point[0] + 1
@@ -350,7 +400,6 @@ def analyze_files(filepaths, hot_lines):
             for hot_ln in this_file_hot_lines:
                 if not (loop_start <= hot_ln <= loop_end):
                     continue
-                # Check it's not inside a nested loop
                 is_in_nested = False
                 for other_loop in loops:
                     if other_loop == loop:
@@ -406,12 +455,26 @@ def analyze_files(filepaths, hot_lines):
                         'size_is_approximate': size_is_approximate
                     },
                     'loop_nest': loop_nest,
-                    'body_lines': body_lines
+                    'body_lines': body_lines,
+                    'array_element_sizes': {}
                 })
             continue
 
+        # Build element size map using AST for all arrays on this line
+        array_element_sizes = {}
         subscripts = find_subscript_on_line(root, line)
         if subscripts:
+            for subscript in subscripts:
+                # Get the array name — walk left until we hit an identifier
+                node = subscript
+                while node.type == 'subscript_expression':
+                    node = node.children[0]
+                if node.type == 'identifier':
+                    arr_name = node.text.decode()
+                    size = get_array_element_size(root, arr_name)
+                    if size:
+                        array_element_sizes[arr_name] = size
+
             for subscript in subscripts:
                 indices = get_subscript_indices(subscript)
                 results.append({
@@ -426,7 +489,8 @@ def analyze_files(filepaths, hot_lines):
                     'pointer_chases': pointer_chases,
                     'struct_info': None,
                     'loop_nest': loop_nest,
-                    'body_lines': body_lines
+                    'body_lines': body_lines,
+                    'array_element_sizes': array_element_sizes
                 })
         else:
             results.append({
@@ -441,7 +505,8 @@ def analyze_files(filepaths, hot_lines):
                 'pointer_chases': pointer_chases,
                 'struct_info': None,
                 'loop_nest': loop_nest,
-                'body_lines': body_lines
+                'body_lines': body_lines,
+                'array_element_sizes': {}
             })
 
     return results

@@ -131,20 +131,26 @@ def detect_loop_tiling(analysis):
         pass
 
     num_arrays = max(len(array_names), 1)
-    element_size = detect_element_size(source_code, array_names)
 
-    # Detect if element size is a default guess
-    element_size_is_default = False
-    if element_size == 4:
-        found_explicit = False
-        for name in array_names:
-            pattern = rf'(\w+)\s+{re.escape(name)}\s*[\[\(]'
-            match = re.search(pattern, source_code)
-            if match and match.group(1) in ('int', 'float'):
-                found_explicit = True
-                break
-        if not found_explicit:
-            element_size_is_default = True
+    # Use AST-detected element sizes if available, fall back to regex
+    array_element_sizes = analysis.get('array_element_sizes', {})
+    if array_element_sizes:
+        element_size = max(array_element_sizes.values())
+        element_size_is_default = False
+    else:
+        element_size = detect_element_size(source_code, array_names)
+        # Detect if element size is a default guess
+        element_size_is_default = False
+        if element_size == 4:
+            found_explicit = False
+            for name in array_names:
+                pattern = rf'(\w+)\s+{re.escape(name)}\s*[\[\(]'
+                match = re.search(pattern, source_code)
+                if match and match.group(1) in ('int', 'float'):
+                    found_explicit = True
+                    break
+            if not found_explicit:
+                element_size_is_default = True
 
     import loop_tiler
     l1_size = get_l1_cache_size()
@@ -211,8 +217,10 @@ def detect_patterns(analyses):
                     break
 
         # Pattern 4: loop tiling
-        # Checked independently — can coexist with loop order mismatch
-        if not chase_found and not struct_found:
+        # Not suggested when pointer chasing is detected — the access pattern
+        # is non-contiguous so tiling won't help. Still suggested alongside
+        # struct stride, since after splitting the struct the tiling advice remains valid.
+        if not chase_found:
             for analysis in line_analyses:
                 result = detect_loop_tiling(analysis)
                 if result:

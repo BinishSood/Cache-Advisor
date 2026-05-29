@@ -53,17 +53,15 @@ int find_first_spike(const vector<TimingResult>& results, double threshold_multi
     return -1;
 }
 
-int find_largest_spike(const vector<TimingResult>& results) {
-    double max_jump = 0;
-    int detected = results.back().size_kb;
+int find_l3_boundary(const vector<TimingResult>& results) {
+    if (results.empty()) return -1;
+    double baseline = results[0].time_ns;
     for (size_t i = 1; i < results.size(); i++) {
-        double jump = results[i].time_ns - results[i-1].time_ns;
-        if (jump > max_jump) {
-            max_jump = jump;
-            detected = results[i-1].size_kb;
+        if (results[i].time_ns > baseline * 3.0) {
+            return results[i-1].size_kb;
         }
     }
-    return detected;
+    return results.back().size_kb;
 }
 
 int main() {
@@ -87,7 +85,7 @@ int main() {
     }
 
     // L3: largest spike
-    int l3 = find_largest_spike(results);
+    int l3 = find_l3_boundary(results);
 
     // Output just the numbers for Python to parse
     // Use fallbacks if detection failed

@@ -13,7 +13,7 @@ def find_source_files(directory):
     """Find all .c and .cpp files in a directory recursively."""
     source_files = []
     for root, dirs, files in os.walk(directory):
-        dirs[:] = [d for d in dirs if d not in ('test', '__pycache__')]
+        dirs[:] = [d for d in dirs if d != '__pycache__']
         for f in files:
             if f.endswith(('.c', '.cpp', '.cc', '.cxx')):
                 source_files.append(os.path.join(root, f))

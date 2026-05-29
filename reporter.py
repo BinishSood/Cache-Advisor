@@ -128,8 +128,10 @@ def report(findings):
             print()
 
             if finding.get('l1_is_default'):
-                print(f"  {DIM}Note: Block size calculated assuming L1=32KB (default).")
-                print(f"  Run with --probe-cache for hardware-measured accuracy.{RESET}")
+                print(f"  {DIM}Note: L1 cache size could not be detected from hardware.")
+                print(f"  Block size calculated using default 32KB.")
+                print(f"  Run with --probe-cache for a hardware-measured value, or check")
+                print(f"  /sys/devices/system/cpu/cpu0/cache/index0/size manually.{RESET}")
                 print()
             if finding.get('element_size_is_default'):
                 print(f"  {DIM}Note: Could not detect array element type.")
