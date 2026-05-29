@@ -155,9 +155,72 @@ def generate_tiled_code(loop_nest, body_lines, block_size):
     return '\n'.join(lines)
 
 
+def resolve_bound(bound_str, source_code):
+    """
+    Try to resolve a bound variable to an integer.
+    Handles #define N 1000 and const/int N = 1000
+    """
+    # Try #define N 1000
+    match = re.search(rf'#define\s+{re.escape(bound_str)}\s+(\d+)', source_code)
+    if match:
+        return int(match.group(1))
+
+    # Try const int N = 1000 or int N = 1000
+    match = re.search(rf'\bint\s+{re.escape(bound_str)}\s*=\s*(\d+)', source_code)
+    if match:
+        return int(match.group(1))
+
+    return None
+
+
 def should_suggest_tiling(analysis):
-    """Suggest tiling when 2+ nested for loops exist."""
+    """
+    Suggest tiling when:
+    - 2+ nested for loops exist
+    - estimated working set exceeds L1 cache size
+    """
     loop_nest = analysis.get('loop_nest', [])
     if len(loop_nest) < 2:
         return False
-    return True
+
+    # Read source to resolve bounds and detect element size
+    source_code = ''
+    try:
+        with open(analysis['file'], 'r') as f:
+            source_code = f.read()
+    except Exception:
+        return True  # can't tell, suggest anyway
+
+    # Get array names and element size
+    array_names = []
+    if analysis.get('source'):
+        array_names = re.findall(r'(\w+)\[', analysis['source'])
+
+    num_arrays = max(len(array_names), 1)
+    element_size = detect_element_size(source_code, array_names)
+    l1_size = get_l1_cache_size()
+    num_loops = len(loop_nest)
+
+    # Try to resolve loop bounds to actual numbers
+    bound_value = None
+    for var, start, bound, comparator, step in loop_nest:
+        # Try direct integer first
+        try:
+            bound_value = int(bound)
+            break
+        except ValueError:
+            # Try resolving from source code
+            resolved = resolve_bound(bound, source_code)
+            if resolved:
+                bound_value = resolved
+                break
+
+    if bound_value is None:
+        # Can't determine working set — suggest anyway
+        # Reporter shows L1 size so user can judge
+        return True
+
+    # Working set = num_arrays * bound^num_loops * element_size
+    # e.g. 3 arrays, N=512, 3 loops, double: 3 * 512^3 * 8
+    working_set = num_arrays * (bound_value ** num_loops) * element_size
+    return working_set > l1_size

@@ -34,28 +34,33 @@ def detect_loop_order_mismatch(analysis):
     if len(index_levels) < 2:
         return None
 
-    is_bad = any(index_levels[i] > index_levels[i+1]
-                 for i in range(len(index_levels)-1))
+    # Find the specific pair that triggered the mismatch
+    bad_pair_index = None
+    for idx in range(len(index_levels) - 1):
+        if index_levels[idx] > index_levels[idx + 1]:
+            bad_pair_index = idx
+            break
 
-    if is_bad:
-        inner_var = loop_vars[-1]
-        outer_var = loop_vars[0]
-        return {
-            'pattern': 'loop_order_mismatch',
-            'file': analysis['file'],
-            'line': analysis['line'],
-            'dlmr': analysis['dlmr'],
-            'd1mr': analysis['d1mr'],
-            'source': analysis['source'],
-            'inner_var': inner_var,
-            'outer_var': outer_var,
-            'indices': indices,
-            'loop_vars': loop_vars,
-            'body_lines': analysis.get('body_lines', []),
-            'loop_nest': analysis.get('loop_nest', [])
-        }
+    if bad_pair_index is None:
+        return None
 
-    return None
+    inner_var = loop_vars[index_levels[bad_pair_index]]
+    outer_var = loop_vars[index_levels[bad_pair_index + 1]]
+
+    return {
+        'pattern': 'loop_order_mismatch',
+        'file': analysis['file'],
+        'line': analysis['line'],
+        'dlmr': analysis['dlmr'],
+        'd1mr': analysis['d1mr'],
+        'source': analysis['source'],
+        'inner_var': inner_var,
+        'outer_var': outer_var,
+        'indices': indices,
+        'loop_vars': loop_vars,
+        'body_lines': analysis.get('body_lines', []),
+        'loop_nest': analysis.get('loop_nest', [])
+    }
 
 
 def detect_pointer_chasing(analysis):
@@ -167,7 +172,6 @@ def detect_loop_tiling(analysis):
 
 def detect_patterns(analyses):
     findings = []
-    seen_lines = set()
 
     from collections import defaultdict
     by_line = defaultdict(list)
@@ -176,8 +180,6 @@ def detect_patterns(analyses):
         by_line[line_key].append(analysis)
 
     for line_key, line_analyses in by_line.items():
-        if line_key in seen_lines:
-            continue
 
         # Pattern 1: loop order mismatch
         mismatch_found = False
@@ -185,46 +187,37 @@ def detect_patterns(analyses):
             result = detect_loop_order_mismatch(analysis)
             if result:
                 findings.append(result)
-                seen_lines.add(line_key)
                 mismatch_found = True
                 break
 
-        if mismatch_found:
-            continue
-
         # Pattern 2: pointer chasing
         chase_found = False
-        for analysis in line_analyses:
-            result = detect_pointer_chasing(analysis)
-            if result:
-                findings.append(result)
-                seen_lines.add(line_key)
-                chase_found = True
-                break
-
-        if chase_found:
-            continue
+        if not mismatch_found:
+            for analysis in line_analyses:
+                result = detect_pointer_chasing(analysis)
+                if result:
+                    findings.append(result)
+                    chase_found = True
+                    break
 
         # Pattern 3: struct stride
         struct_found = False
-        for analysis in line_analyses:
-            result = detect_struct_stride(analysis)
-            if result:
-                findings.append(result)
-                seen_lines.add(line_key)
-                struct_found = True
-                break
-
-        if struct_found:
-            continue
+        if not mismatch_found and not chase_found:
+            for analysis in line_analyses:
+                result = detect_struct_stride(analysis)
+                if result:
+                    findings.append(result)
+                    struct_found = True
+                    break
 
         # Pattern 4: loop tiling
-        for analysis in line_analyses:
-            result = detect_loop_tiling(analysis)
-            if result:
-                findings.append(result)
-                seen_lines.add(line_key)
-                break
+        # Checked independently — can coexist with loop order mismatch
+        if not chase_found and not struct_found:
+            for analysis in line_analyses:
+                result = detect_loop_tiling(analysis)
+                if result:
+                    findings.append(result)
+                    break
 
     return findings
 

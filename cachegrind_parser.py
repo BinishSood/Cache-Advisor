@@ -2,6 +2,7 @@ import re
 import sys
 
 def parse_annotated_output(filepath, threshold=0.01):
+    #filepath is cg_annotated file. threshold = 0.01 if nothing provided by user, else the value provided by user
     hot_lines = []
     current_file = None
     in_source_section = False
@@ -13,6 +14,7 @@ def parse_annotated_output(filepath, threshold=0.01):
     for line in lines:
         # Detect current source file being annotated
         file_match = re.match(r'-- Annotated source file: (.+)', line)
+        #(.+) captures the file path
         if file_match:
             current_file = file_match.group(1).strip()
             in_source_section = True

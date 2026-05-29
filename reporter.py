@@ -59,50 +59,6 @@ def report(findings):
                     print(f"  applying the fix.{RESET}")
                     print()
 
-            # Tiling suggestion for 2+ loops
-            if len(finding['loop_vars']) >= 2 and finding.get('body_lines'):
-                from loop_tiler import (get_l1_cache_size, calculate_block_size,
-                                        detect_element_size, generate_tiled_code)
-                import loop_tiler
-
-                source_code = ''
-                try:
-                    with open(finding['file'], 'r') as f:
-                        source_code = f.read()
-                except Exception:
-                    pass
-
-                array_names = re.findall(r'(\w+)\[', ' '.join(finding['body_lines']))
-                num_arrays = max(len(array_names), 1)
-                element_size = detect_element_size(source_code, array_names)
-                l1_size = get_l1_cache_size()
-                l1_is_default = loop_tiler.PROBED_L1_KB is None
-                block_size = calculate_block_size(l1_size, num_arrays, element_size)
-
-                corrected_body = []
-                for bl in finding['body_lines']:
-                    corrected = bl.replace(finding['source'], fixed)
-                    corrected_body.append(corrected)
-
-                loop_nest = finding.get('loop_nest', [])
-                if not loop_nest:
-                    loop_nest = [(var, '0', 'N', '<', '1') for var in finding['loop_vars']]
-
-                tiled_code = generate_tiled_code(loop_nest, corrected_body, block_size)
-
-                print(f"  {DIM}Tip: After fixing loop order, also consider")
-                print(f"  loop tiling for further improvement.")
-                print(f"  Here is the tiled version (block size {block_size}):{RESET}")
-                print()
-                for line in tiled_code.split('\n'):
-                    print(f"    {CYAN}{line}{RESET}")
-                print()
-
-                if l1_is_default:
-                    print(f"  {DIM}Note: Block size calculated assuming L1=32KB (default).")
-                    print(f"  Run with --probe-cache for hardware-measured accuracy.{RESET}")
-                    print()
-
             print(f"{DIM}{'='*60}{RESET}\n")
 
         elif finding['pattern'] == 'pointer_chasing':
@@ -154,16 +110,16 @@ def report(findings):
             print(f"{DIM}{'='*60}{RESET}\n")
 
         elif finding['pattern'] == 'loop_tiling':
-            print(f"{YELLOW}{BOLD}[Issue {i}] Loop Tiling Opportunity{RESET}")
+            print(f"{YELLOW}{BOLD}[Issue {i}] Loop Tiling Required{RESET}")
             print(f"  {YELLOW}{BOLD}File{RESET}  : {finding['file']}")
             print(f"  {YELLOW}{BOLD}Line{RESET}  : {finding['line']}")
             print(f"  {YELLOW}{BOLD}Code{RESET}  : {CYAN}{finding['source']}{RESET}")
             print(f"  {YELLOW}{BOLD}Stats{RESET} : {RED}{finding['dlmr']:,} last-level cache misses{RESET}")
             print()
             print(f"  {MAGENTA}{BOLD}Problem:{RESET}")
-            print(f"    This loop nest has high cache misses even with")
-            print(f"    correct loop order. The working set is too large")
-            print(f"    to fit in L1 cache ({finding['l1_size']//1024}KB).")
+            print(f"    The working set of this loop nest exceeds L1 cache")
+            print(f"    ({finding['l1_size']//1024}KB). Even with correct loop order,")
+            print(f"    data is evicted before being reused, causing cache misses.")
             print()
             print(f"  {GREEN}{BOLD}Fix — Apply loop tiling with block size {finding['block_size']}:{RESET}")
             print()
