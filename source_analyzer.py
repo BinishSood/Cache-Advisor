@@ -53,24 +53,31 @@ def get_enclosing_loops(root_node, target_line):
 
 def find_pointer_chase(loop_node):
     def walk(node, depth=0):
-        # Don't recurse into nested loops
         if depth > 0 and node.type in ('for_statement', 'while_statement'):
             return None
         if node.type == 'assignment_expression':
             children = [c for c in node.children if c.type != '=']
             if len(children) == 2:
-                left = children[0]
-                right = children[1]
-                if (left.type == 'identifier' and
+                left, right = children
+                if (left.type in ('identifier', 'field_expression') and
                         right.type == 'field_expression'):
                     right_children = [c for c in right.children
                                       if c.type not in ('->', '.')]
                     if len(right_children) == 2:
                         obj = right_children[0]
                         field = right_children[1]
-                        if (obj.type == 'identifier' and
-                                obj.text.decode() == left.text.decode()):
-                            return (left.text.decode(), field.text.decode())
+
+                        if left.type == 'identifier':
+                            left_var = left.text.decode()
+                        elif left.type == 'field_expression':
+                            left_children = [c for c in left.children
+                                             if c.type not in ('->', '.')]
+                            left_var = left_children[0].text.decode() if left_children else None
+                        else:
+                            left_var = None
+
+                        if left_var and obj.type == 'identifier' and obj.text.decode() == left_var:
+                            return (left_var, field.text.decode())
         for child in node.children:
             result = walk(child, depth + 1)
             if result:
@@ -78,6 +85,54 @@ def find_pointer_chase(loop_node):
         return None
 
     return walk(loop_node)
+
+def find_pointer_chase_tmp(loop_node):
+    tmp_assignments = {}
+
+    def collect_tmp(node, depth=0):
+        if depth > 0 and node.type in ('for_statement', 'while_statement'):
+            return
+        if node.type == 'assignment_expression':
+            children = [c for c in node.children if c.type != '=']
+            if len(children) == 2:
+                left, right = children
+                if left.type == 'identifier' and right.type == 'field_expression':
+                    field_children = [c for c in right.children
+                                      if c.type not in ('->', '.')]
+                    if len(field_children) == 2:
+                        obj, field = field_children
+                        if obj.type == 'identifier':
+                            tmp_assignments[left.text.decode()] = (obj.text.decode(), field.text.decode())
+        for child in node.children:
+            collect_tmp(child, depth + 1)
+
+    collect_tmp(loop_node)
+
+    if not tmp_assignments:
+        return None
+
+    results = []
+
+    def find_reassign(node, depth=0):
+        if depth > 0 and node.type in ('for_statement', 'while_statement'):
+            return
+        if node.type == 'assignment_expression':
+            children = [c for c in node.children if c.type != '=']
+            if len(children) == 2:
+                left, right = children
+                if (left.type == 'identifier' and
+                        right.type == 'identifier'):
+                    var = left.text.decode()
+                    tmp = right.text.decode()
+                    if tmp in tmp_assignments:
+                        original_var, field = tmp_assignments[tmp]
+                        if original_var == var:
+                            results.append((var, field))
+        for child in node.children:
+            find_reassign(child, depth + 1)
+
+    find_reassign(loop_node)
+    return results if results else None
 
 
 def get_subscript_indices(subscript_node):
@@ -240,14 +295,17 @@ def find_struct_size(root_node, struct_name):
     return walk(root_node)
 
 
+SKIP_KEYWORDS = {'static', 'const', 'volatile', 'extern', 'register', 'struct', 'unsigned', 'signed'}
+
 def find_array_type(root_node, array_name):
     def walk(node):
         if node.type == 'declaration':
             text = node.text.decode()
             if array_name in text and '[' in text:
                 parts = text.strip().split()
-                if len(parts) >= 2:
-                    return parts[0]
+                for part in parts:
+                    if part not in SKIP_KEYWORDS and part != array_name and '[' not in part:
+                        return part
         for child in node.children:
             result = walk(child)
             if result is not None:
@@ -413,6 +471,12 @@ def analyze_files(filepaths, hot_lines):
                 result = find_pointer_chase(loop)
                 if result and result not in pointer_chases:
                     pointer_chases.append(result)
+
+                tmp_results = find_pointer_chase_tmp(loop)
+                if tmp_results:
+                    for r in tmp_results:
+                        if r not in pointer_chases:
+                            pointer_chases.append(r)
 
         loop_vars = [get_loop_variable(l) for l in loops
                      if l.type == 'for_statement']
