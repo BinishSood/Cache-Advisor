@@ -2,6 +2,7 @@ import sys
 import os
 import subprocess
 import argparse
+import tempfile
 import loop_tiler
 from cachegrind_parser import parse_annotated_output
 from source_analyzer import analyze_files
@@ -29,6 +30,7 @@ def find_main_file(source_files):
             return filepath
     return None
 
+
 def find_makefile(directory):
     """Check if directory has a Makefile or CMake build system."""
     for name in ('Makefile', 'makefile', 'GNUmakefile', 'CMakeLists.txt'):
@@ -37,42 +39,42 @@ def find_makefile(directory):
     return False
 
 
-def compile_files(source_files, binary_name):
+def compile_files(source_files, binary_path):
     """Compile all source files together."""
     print(f"[1/3] Compiling {len(source_files)} file(s)...")
     has_cpp = any(f.endswith(('.cpp', '.cc', '.cxx')) for f in source_files)
     compiler = 'g++' if has_cpp else 'gcc'
-    cmd = [compiler, '-g', '-O1', '-o', binary_name] + source_files
+    cmd = [compiler, '-g', '-O1', '-o', binary_path] + source_files
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
         print(f"Compilation failed:\n{result.stderr}")
         sys.exit(1)
 
 
-def run_cachegrind(binary_name):
+def run_cachegrind(binary_path, work_dir):
     """Run cachegrind on the compiled binary."""
     print(f"[2/3] Running Cachegrind (this may take a minute)...")
     subprocess.run(
         ['valgrind', '--tool=cachegrind', '--cache-sim=yes',
-         f'./{binary_name}'],
+         f'--cachegrind-out-file={work_dir}/cachegrind.out',
+         binary_path],
         capture_output=True, text=True
     )
-    cg_files = [f for f in os.listdir('.')
-                if f.startswith('cachegrind.out.')]
-    if not cg_files:
+    cg_file = os.path.join(work_dir, 'cachegrind.out')
+    if not os.path.exists(cg_file):
         print("Cachegrind output not found.")
         sys.exit(1)
-    return max(cg_files, key=os.path.getmtime)
+    return cg_file
 
 
-def annotate(cg_file):
+def annotate(cg_file, work_dir):
     """Run cg_annotate and save output."""
     print(f"[3/3] Analyzing cache behavior...")
     result = subprocess.run(
         ['cg_annotate', cg_file],
         capture_output=True, text=True
     )
-    annotated_file = 'cachegrind_annotated.txt'
+    annotated_file = os.path.join(work_dir, 'cachegrind_annotated.txt')
     with open(annotated_file, 'w') as f:
         f.write(result.stdout)
     return annotated_file
@@ -138,7 +140,7 @@ def main():
                 print(f"  cg_annotate cachegrind.out.<pid> > annotated.txt")
                 print(f"  python3 main.py annotated.txt <source_file>")
                 sys.exit(1)
-                
+
             source_files = find_source_files(target)
             if not source_files:
                 print(f"No .c or .cpp files found in {target}")
@@ -157,12 +159,19 @@ def main():
             print(f"Error: {target} is not a source file or directory")
             sys.exit(1)
 
-        binary_name = 'cache_advisor_bin'
-        compile_files(source_files, binary_name)
-        cg_file = run_cachegrind(binary_name)
-        annotated_file = annotate(cg_file)
+        with tempfile.TemporaryDirectory() as work_dir:
+            binary_path = os.path.join(work_dir, 'cache_advisor_bin')
+            compile_files(source_files, binary_path)
+            cg_file = run_cachegrind(binary_path, work_dir)
+            annotated_file = annotate(cg_file, work_dir)
 
-    # Analyze
+            hot_lines = parse_annotated_output(annotated_file, threshold=args.threshold)
+            analyses = analyze_files(source_files, hot_lines)
+            findings = detect_patterns(analyses)
+            report(findings)
+            return  # exit before the analyze block below
+
+    # Manual mode analyze
     hot_lines = parse_annotated_output(annotated_file, threshold=args.threshold)
     analyses = analyze_files(source_files, hot_lines)
     findings = detect_patterns(analyses)

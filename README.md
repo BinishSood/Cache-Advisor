@@ -81,15 +81,23 @@ for (int i = 0; i < N; i += BLOCK)
 
 ---
 
-## Requirements
+## Installation
 
-- Linux (x86-64 or ARM64)
-- Python 3.10+
-- GCC or G++
-- Valgrind
+**Requirements:** Linux (x86-64 or ARM64), Python 3.10+, GCC or G++, Valgrind.
 
+1. Clone the repository:
+```bash
+git clone https://github.com/BinishSood/cache-advisor.git
+cd cache-advisor
+```
+
+2. Install system dependencies:
 ```bash
 sudo apt install valgrind gcc g++
+```
+
+3. Install Python dependencies:
+```bash
 pip3 install tree-sitter tree-sitter-c tree-sitter-cpp --break-system-packages
 ```
 
@@ -97,11 +105,13 @@ pip3 install tree-sitter tree-sitter-c tree-sitter-cpp --break-system-packages
 
 ## Usage
 
+Run Cache Advisor from anywhere — point it at your source file or project directory.
+
 ### Auto mode — just point it at your source file
 
 ```bash
-python3 main.py your_program.c
-python3 main.py your_program.cpp
+python3 /path/to/cache_advisor/main.py your_program.c
+python3 /path/to/cache_advisor/main.py your_program.cpp
 ```
 
 Cache Advisor compiles your program, runs Cachegrind, and analyzes the results automatically.
@@ -109,7 +119,7 @@ Cache Advisor compiles your program, runs Cachegrind, and analyzes the results a
 ### Directory mode — multi-file projects
 
 ```bash
-python3 main.py src/
+python3 /path/to/cache_advisor/main.py src/
 ```
 
 Finds all `.c` and `.cpp` files, detects which has `main()`, compiles them together, and analyzes.
@@ -121,7 +131,7 @@ gcc -g -O1 -o program your_program.c
 valgrind --tool=cachegrind --cache-sim=yes ./program
 cg_annotate cachegrind.out.<pid> > annotated.txt
 
-python3 main.py annotated.txt your_program.c
+python3 /path/to/cache_advisor/main.py annotated.txt your_program.c
 ```
 
 ---
@@ -132,7 +142,7 @@ python3 main.py annotated.txt your_program.c
 |---|---|
 | `--probe-cache` | Measure actual L1/L2/L3 cache sizes using hardware timing. More accurate block size calculation for loop tiling. |
 | `--threshold 0.05` | Only flag lines responsible for more than 5% of total LLC misses. Default is 1%. Increase to reduce noise on programs with many hotspots. |
-| `--element-size 8` | Override array element size in bytes. Useful when the tool cannot detect the type (e.g. typedefs, templated types). |
+| `--element-size 8` | Override array element size in bytes. Useful when the tool cannot detect the type (e.g. typedefs, templated types). **This is a global override — it applies to all arrays on all hot lines, not to a specific array.** |
 
 ---
 
@@ -223,13 +233,13 @@ your_program.c
   Human-readable output with color, fix suggestions, and generated code
 ```
 
-**Cachegrind** identifies where misses happen. **tree-sitter** parses the source code into an AST. **pattern_detector** applies rules to find known bad patterns. **reporter** formats the findings and generates corrected code.
+**Cachegrind** identifies where misses happen. **tree-sitter** parses the source code into an AST. **pattern_detector** applies rules to find known bad patterns. **reporter** formats the findings and reports corrected code.
 
 ---
 
 ## Cache probe
 
-The `--probe-cache` flag compiles and runs a hardware timing probe (`cache_probe/cache_probe.cpp`) that measures your actual L1, L2, and L3 cache sizes by observing access latency spikes at increasing array sizes. This uses the pointer chasing technique — a well-known method for cache characterization.
+The `--probe-cache` flag compiles and runs a hardware timing probe ([cache_probe/cache_probe.cpp](cache_probe/cache_probe.cpp)) that measures your actual L1, L2, and L3 cache sizes by observing access latency spikes at increasing array sizes. This uses the pointer chasing technique — a well-known method for cache characterization.
 
 On systems where sysfs does not expose cache info (VMs, some containers), this gives accurate hardware measurements for better tiling block size calculation.
 
@@ -238,12 +248,25 @@ On systems where sysfs does not expose cache info (VMs, some containers), this g
 ## Assumptions and limitations
 
 - **Loop bounds**: if bounds are variable (e.g. `N`), the tool resolves them from `#define` and `const int` declarations. Computed bounds are not supported.
+
 - **Element type detection**: uses tree-sitter's AST to resolve array element types from declarations. Falls back to regex for cases the AST cannot resolve. Uses the largest detected type across all arrays for a conservative block size. Templated types such as `std::vector<std::vector<int>>` cannot be resolved — the tool warns and defaults to 4 bytes (int). Use `--element-size` to override.
-- **Struct size**: calculated by summing known primitive field sizes. Typedefs and nested structs may produce approximate sizes — the tool warns when this happens.
+
+- **`--element-size` is global**: the override applies to every array on every hot line, not to a specific array. If your program mixes arrays of different element sizes, the override may produce inaccurate block sizes for some of them.
+
+- **Struct size**: calculated by summing known primitive field sizes. Bitfields and compiler padding (e.g. alignment padding inserted between fields) are not accounted for — the estimated size may differ from `sizeof`. Typedefs and nested structs may also produce approximate sizes. The tool warns when this happens.
+
+- **Loop tiling threshold**: the working set estimate uses the number of loops as the dimension count, which may overestimate for arrays with fewer dimensions than loops (e.g. a 2D array inside a 3-loop nest). Tiling may be suggested when it isn't strictly necessary, but the generated tiled code is always valid.
+
+- **Pointer chasing in recursive functions**: not detected. The tool only analyzes pointer updates within loop bodies. Traversal implemented via recursion (e.g. tree walks, recursive list processing) produces no finding.
+
 - **Cache line size**: detected from `/sys/devices/system/cpu/cpu0/cache/index0/coherency_line_size`. Defaults to 64 bytes.
+
 - **L1 cache size**: detected from sysfs or `getconf`, with `--probe-cache` as the most accurate option. Defaults to 32KB.
+
 - **Compiler optimization**: compiles with `-O1`. Higher optimization levels may hide patterns by reordering memory accesses.
+
 - **Dynamic patterns only**: only code paths actually executed during the Cachegrind run are analyzed.
+
 - **False sharing**: not detected. Detecting false sharing in multithreaded code requires inter-thread analysis beyond the scope of this tool.
 
 ---
@@ -260,16 +283,6 @@ cache_advisor/
 ├── loop_tiler.py          # block size calculation and tiled code generation
 ├── cache_probe/
 │   └── cache_probe.cpp    # hardware cache size measurement via pointer chasing
-└── test/
-    ├── matrix.c           # loop order mismatch (2D)
-    ├── matrix.cpp         # loop order mismatch (C++)
-    ├── matmul.c           # matrix multiplication — loop order + tiling
-    ├── linked_list.c      # pointer chasing
-    ├── nested_chase.c     # multiple independent pointer chains
-    ├── struct_access.c    # large struct field access
-    ├── tiling_only.c      # correct loop order but working set too large
-    ├── edge_cases.c       # various edge cases
-    └── cpp_vector.cpp     # C++ vector compatibility
 ```
 
 ---
@@ -281,4 +294,10 @@ cache_advisor/
 | C | ✅ | ✅ | ✅ | ✅ |
 | C++ | ✅ | ✅ | ✅ | ✅ |
 
-C++ `std::vector<T>` subscript access is detected correctly. Nested `vector<vector<T>>` loop order is detected, but element type resolution is not supported for templated types — use `--element-size` to provide the correct size for accurate tiling block calculation. Note that nested vectors have non-contiguous rows in memory — a flat `vector<T>` with manual indexing is always preferable for cache performance.
+C++ `std::vector<T>` subscript access is detected correctly. Nested `vector<vector<T>>` is detected but note that its rows are non-contiguous in memory — a flat `vector<T>` with manual indexing is always preferable for performance.
+
+---
+
+## License
+
+MIT License.
