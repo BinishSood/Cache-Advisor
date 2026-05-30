@@ -221,9 +221,7 @@ def should_suggest_tiling(analysis):
     l1_size = get_l1_cache_size()
 
     # Use number of array dimensions (indices), not number of loops
-    num_dims = len(analysis.get('indices', []))
-    if num_dims == 0:
-        num_dims = len(loop_nest)
+    num_dims = len(loop_nest)
 
     bound_value = None
     for var, start, bound, comparator, step in loop_nest:

@@ -76,7 +76,7 @@ def find_pointer_chase(loop_node):
                         else:
                             left_var = None
 
-                        if left_var and obj.type == 'identifier' and obj.text.decode() == left_var:
+                        if left_text and obj.text.decode() == left_text:
                             return (left_var, field.text.decode())
         for child in node.children:
             result = walk(child, depth + 1)
