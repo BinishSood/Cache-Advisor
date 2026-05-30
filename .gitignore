@@ -1,17 +1,23 @@
-__pycache__/
-*.pyc
+# Cachegrind output
 cachegrind.out.*
 cachegrind_annotated.txt
-annotated*.txt
+
+# Compiled binaries
 cache_advisor_bin
-# Compiled test binaries
-matrix
-matmul
-linked_list
-edge_cases
-interprocedural
-nested_chase
-struct_access
-matrix_cpp
-matrix_f
-cache_advisor_bin
+*.o
+*.out
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Test directory
+test/
+
+# Temp files
+/tmp/
+
+# requirements file
+requirements.txt
