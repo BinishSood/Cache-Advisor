@@ -258,6 +258,9 @@ def find_array_type(root_node, array_name):
 
 
 def extract_loop_info_from_node(for_node):
+    """
+    Extract (variable, start, bound, comparator, step) from a for_statement node.
+    """
     var = None
     start = '0'
     bound = None
@@ -273,40 +276,31 @@ def extract_loop_info_from_node(for_node):
                         var = tokens[0].text.decode()
                         start = tokens[1].text.decode()
 
-        # Style 2: for (i = 0; ...) — assignment init
         elif child.type == 'assignment_expression':
-            tokens = [t for t in child.children if t.type != '=']
-            if len(tokens) >= 2:
-                var = tokens[0].text.decode()
-                start = tokens[1].text.decode()
+            operators = [t.type for t in child.children]
+            if '+=' in operators or '-=' in operators:
+                # Update expression: i += 2
+                step_tokens = [t for t in child.children
+                               if t.type not in ('identifier', '+=', '-=')]
+                if step_tokens:
+                    step = step_tokens[0].text.decode()
+            else:
+                # Init expression: i = 0
+                tokens = [t for t in child.children if t.type != '=']
+                if len(tokens) >= 2:
+                    var = tokens[0].text.decode()
+                    start = tokens[1].text.decode()
 
         elif child.type == 'binary_expression':
-            children = list(child.children)
-            # Find comparator token
-            comparator_token = next(
-                (c for c in children if c.type in ('<', '<=', '>', '>=')), None
-            )
-            if comparator_token:
-                comparator = comparator_token.type
-                operands = [c for c in children if c.type not in ('<', '<=', '>', '>=')]
-                if len(operands) == 2:
-                    left, right = operands
-                    # The bound is whichever operand is NOT the loop variable
-                    for operand in (left, right):
-                        if operand.type != 'identifier' or operand.text.decode() != var:
-                            bound = operand.text.decode()
-                            break
-                            bound = c.text.decode()
+            children = [c for c in child.children]
+            for c in children:
+                if c.type in ('<', '<=', '>', '>='):
+                    comparator = c.type
+                elif c.type not in ('identifier',) or (var and c.text.decode() != var):
+                    bound = c.text.decode()
 
         elif child.type == 'update_expression':
             step = '1'
-
-        # Step: for (int i = 0; i < N; i += 2)
-        elif child.type == 'compound_assignment_expr':
-            tokens = [t for t in child.children
-                      if t.type not in ('+=', '-=', '*=', '/=')]
-            if len(tokens) >= 2:
-                step = tokens[1].text.decode()
 
     return var, start, bound, comparator, step
 
@@ -464,6 +458,7 @@ def analyze_files(filepaths, hot_lines):
         array_element_sizes = {}
         subscripts = find_subscript_on_line(root, line)
         if subscripts:
+            #loop order mismatch or tiling
             for subscript in subscripts:
                 # Get the array name — walk left until we hit an identifier
                 node = subscript
@@ -493,6 +488,7 @@ def analyze_files(filepaths, hot_lines):
                     'array_element_sizes': array_element_sizes
                 })
         else:
+            #pointer chase
             results.append({
                 'file': matched_filepath,
                 'line': line,

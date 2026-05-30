@@ -121,33 +121,49 @@ def detect_element_size(source_code, array_names):
 
 
 def generate_tiled_code(loop_nest, body_lines, block_size):
+    """
+    Generate tiled version of a loop nest.
+    loop_nest: [(var, start, bound, comparator, step), ...]
+    """
     indent = '    '
     lines = []
     n = len(loop_nest)
 
-    # Use a prefix that avoids colliding with existing variables
-    block_vars = [f"_b{var}" for var, _, _, _, _ in loop_nest]
+    block_vars = [f"t_{var}" for var, _, _, _, _ in loop_nest]
 
     lines.append(f'/* Tiled version - block size: {block_size} */')
     lines.append(f'#define BLOCK {block_size}')
     lines.append('')
 
+    # Precompute outer block step for each loop
+    block_steps = []
+    for var, start, bound, comparator, step in loop_nest:
+        if step == '1':
+            block_steps.append('BLOCK')
+        else:
+            block_steps.append(f'BLOCK * {step}')
+
+    # Outer blocking loops — step by BLOCK * original_step
     for level, (var, start, bound, comparator, step) in enumerate(loop_nest):
         lines.append(indent * level +
-                     f'for (int {var} = {start}; {var} {comparator} {bound}; {var} += BLOCK)')
+                     f'for (int {var} = {start}; {var} {comparator} {bound}; {var} += {block_steps[level]})')
 
+    # Inner loops — step by original step
     for level, (var, start, bound, comparator, step) in enumerate(loop_nest):
         bvar = block_vars[level]
+        if step == '1':
+            inner_step = f'{bvar}++'
+        else:
+            inner_step = f'{bvar} += {step}'
         lines.append(indent * (n + level) +
                      f'for (int {bvar} = {var}; '
-                     f'{bvar} < {var} + BLOCK && {bvar} {comparator} {bound}; '
-                     f'{bvar}++)')
+                     f'{bvar} < {var} + {block_steps[level]} && {bvar} {comparator} {bound}; '
+                     f'{inner_step})')
 
-    # Build a single-pass substitution map to avoid chained renames
+    # Body with loop vars renamed to block vars
     rename_map = {var: bvar for (var, _, _, _, _), bvar in zip(loop_nest, block_vars)}
 
     def rename_vars(line):
-        # Replace all loop vars in one pass using a single regex
         pattern = re.compile(
             r'\b(' + '|'.join(re.escape(v) for v in rename_map) + r')\b'
         )
