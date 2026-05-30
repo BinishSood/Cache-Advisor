@@ -29,6 +29,13 @@ def find_main_file(source_files):
             return filepath
     return None
 
+def find_makefile(directory):
+    """Check if directory has a Makefile or CMake build system."""
+    for name in ('Makefile', 'makefile', 'GNUmakefile', 'CMakeLists.txt'):
+        if os.path.exists(os.path.join(directory, name)):
+            return True
+    return False
+
 
 def compile_files(source_files, binary_name):
     """Compile all source files together."""
@@ -120,6 +127,18 @@ def main():
         target = args.target
 
         if os.path.isdir(target):
+            if find_makefile(target):
+                print("Build system detected (Makefile/CMake).")
+                print("Cache Advisor cannot auto-compile this project.")
+                print("Please compile manually with debug symbols and run in manual mode:")
+                print()
+                print(f"  cd {target}")
+                print(f"  make CFLAGS='-g -O1'          # or cmake --build .")
+                print(f"  valgrind --tool=cachegrind --cache-sim=yes ./<your_binary>")
+                print(f"  cg_annotate cachegrind.out.<pid> > annotated.txt")
+                print(f"  python3 main.py annotated.txt <source_file>")
+                sys.exit(1)
+                
             source_files = find_source_files(target)
             if not source_files:
                 print(f"No .c or .cpp files found in {target}")
