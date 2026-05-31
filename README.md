@@ -29,7 +29,7 @@ for (int i = 0; i < N; i++)
         sum += arr[i][j];   // sequential access, cache friendly
 ```
 
-Detected for 2D and 3D arrays in both C and C++.
+Detected for multidimensional arrays in both C and C++.
 
 ---
 
