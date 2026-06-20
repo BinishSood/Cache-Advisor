@@ -1,4 +1,5 @@
 import re
+from false_sharing_reporter import _report_finding as _report_false_sharing_finding
 
 # ANSI color codes
 RED = '\033[91m'
@@ -13,7 +14,6 @@ RESET = '\033[0m'
 
 def report(findings):
     if not findings:
-        print(f"\n{GREEN}{BOLD}✓ No cache inefficiency patterns detected.{RESET}\n")
         return
 
     print(f"\n{BOLD}{'='*60}{RESET}")
@@ -22,7 +22,10 @@ def report(findings):
 
     for i, finding in enumerate(findings, 1):
 
-        if finding['pattern'] == 'loop_order_mismatch':
+        if finding['pattern'] == 'false_sharing':
+            _report_false_sharing_finding(finding, i)
+
+        elif finding['pattern'] == 'loop_order_mismatch':
             dims = len(finding['indices'])
             correct_indices = sorted(
                 finding['indices'],

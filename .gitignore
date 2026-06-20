@@ -21,3 +21,8 @@ test/
 
 # requirements file
 requirements.txt
+
+# perf profiling output
+perf.data
+perf.data.old
+*.data

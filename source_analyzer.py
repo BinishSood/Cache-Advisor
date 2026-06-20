@@ -52,6 +52,10 @@ def get_enclosing_loops(root_node, target_line):
 
 
 def find_pointer_chase(loop_node):
+    """
+    Detect direct pointer chasing: 'node = node->next' within a loop.
+    Returns (var_name, field_name) or None.
+    """
     def walk(node, depth=0):
         if depth > 0 and node.type in ('for_statement', 'while_statement'):
             return None
@@ -59,25 +63,17 @@ def find_pointer_chase(loop_node):
             children = [c for c in node.children if c.type != '=']
             if len(children) == 2:
                 left, right = children
-                if (left.type in ('identifier', 'field_expression') and
+                # Pattern: identifier = field_expression
+                # e.g.    node      = node->next
+                if (left.type == 'identifier' and
                         right.type == 'field_expression'):
                     right_children = [c for c in right.children
                                       if c.type not in ('->', '.')]
                     if len(right_children) == 2:
-                        obj = right_children[0]
-                        field = right_children[1]
-
-                        if left.type == 'identifier':
-                            left_var = left.text.decode()
-                        elif left.type == 'field_expression':
-                            left_children = [c for c in left.children
-                                             if c.type not in ('->', '.')]
-                            left_var = left_children[0].text.decode() if left_children else None
-                        else:
-                            left_var = None
-
-                        if left_text and obj.text.decode() == left_text:
-                            return (left_var, field.text.decode())
+                        obj, field = right_children
+                        if (obj.type == 'identifier' and
+                                obj.text.decode() == left.text.decode()):
+                            return (left.text.decode(), field.text.decode())
         for child in node.children:
             result = walk(child, depth + 1)
             if result:
@@ -259,7 +255,7 @@ def estimate_struct_size(struct_node):
                     array_match = re.search(r'\[(\d+)\]', field_text)
                     found = False
                     for type_name, size in type_sizes.items():
-                        if type_name in field_text:
+                        if re.search(rf'\b{type_name}\b', field_text):
                             if array_match:
                                 total += size * int(array_match.group(1))
                             else:
@@ -277,15 +273,27 @@ def estimate_struct_size(struct_node):
 def find_struct_size(root_node, struct_name):
     """
     Find a struct definition by name and estimate its size.
+    Handles two forms:
+      1. typedef struct { ... } Name;   (type_definition node)
+      2. struct Name { ... };           (struct_specifier with named type_identifier)
     Returns (size, is_approximate) or None.
     """
     def walk(node):
+        # Form 1: typedef struct { ... } Name;
         if node.type == 'type_definition':
             type_text = node.text.decode()
             if struct_name in type_text and 'struct' in type_text:
                 for child in node.children:
                     if child.type == 'struct_specifier':
                         return estimate_struct_size(child)
+
+        # Form 2: struct Name { ... }; — struct_specifier whose first
+        # type_identifier child matches the name we are looking for.
+        if node.type == 'struct_specifier':
+            for child in node.children:
+                if child.type == 'type_identifier' and child.text.decode() == struct_name:
+                    return estimate_struct_size(node)
+
         for child in node.children:
             result = walk(child)
             if result is not None:
@@ -318,6 +326,11 @@ def find_array_type(root_node, array_name):
 def extract_loop_info_from_node(for_node):
     """
     Extract (variable, start, bound, comparator, step) from a for_statement node.
+
+    Uses tree-sitter named children to cleanly separate the initializer,
+    condition, and update clauses, avoiding the previous bug where an update
+    expression of the form 'i = i + 1' (no +=) would overwrite the correctly
+    parsed init start value.
     """
     var = None
     start = '0'
@@ -325,40 +338,65 @@ def extract_loop_info_from_node(for_node):
     comparator = '<'
     step = '1'
 
-    for child in for_node.children:
-        if child.type == 'declaration':
-            for sub in child.children:
+    init_node  = for_node.child_by_field_name('initializer')
+    cond_node  = for_node.child_by_field_name('condition')
+    update_node = for_node.child_by_field_name('update')
+
+    # --- Initializer: 'int i = 0'  or  'i = 0' ---
+    if init_node is not None:
+        if init_node.type == 'declaration':
+            for sub in init_node.children:
                 if sub.type == 'init_declarator':
                     tokens = [t for t in sub.children if t.type != '=']
                     if len(tokens) >= 2:
                         var = tokens[0].text.decode()
                         start = tokens[1].text.decode()
+        elif init_node.type == 'assignment_expression':
+            tokens = [t for t in init_node.children if t.type != '=']
+            if len(tokens) >= 2:
+                var = tokens[0].text.decode()
+                start = tokens[1].text.decode()
 
-        elif child.type == 'assignment_expression':
-            operators = [t.type for t in child.children]
+    # --- Condition: 'i < N'  or  'i <= N' ---
+    if cond_node is not None and cond_node.type == 'binary_expression':
+        for c in cond_node.children:
+            if c.type in ('<', '<=', '>', '>='):
+                comparator = c.type
+            elif c.type not in ('identifier',) or (var and c.text.decode() != var):
+                bound = c.text.decode()
+
+    # --- Update: 'i++'  or  'i += 2'  or  'i = i + 1' ---
+    if update_node is not None:
+        if update_node.type == 'update_expression':
+            step = '1'
+        elif update_node.type == 'assignment_expression':
+            operators = [t.type for t in update_node.children]
             if '+=' in operators or '-=' in operators:
-                # Update expression: i += 2
-                step_tokens = [t for t in child.children
-                               if t.type not in ('identifier', '+=', '-=')]
+                # i += 2  or  i += STEP
+                # Skip the loop variable and the operator, take whatever remains.
+                step_tokens = [t for t in update_node.children
+                               if t.type not in ('+=', '-=')
+                               and not (t.type == 'identifier' and var
+                                        and t.text.decode() == var)]
                 if step_tokens:
                     step = step_tokens[0].text.decode()
             else:
-                # Init expression: i = 0
-                tokens = [t for t in child.children if t.type != '=']
-                if len(tokens) >= 2:
-                    var = tokens[0].text.decode()
-                    start = tokens[1].text.decode()
-
-        elif child.type == 'binary_expression':
-            children = [c for c in child.children]
-            for c in children:
-                if c.type in ('<', '<=', '>', '>='):
-                    comparator = c.type
-                elif c.type not in ('identifier',) or (var and c.text.decode() != var):
-                    bound = c.text.decode()
-
-        elif child.type == 'update_expression':
-            step = '1'
+                # i = i + 3  or  i = i - 1  or  i = 3 + i
+                # The right-hand side is a binary_expression.
+                # Walk its children: skip the loop variable, take the step value.
+                rhs = None
+                for t in update_node.children:
+                    if t.type not in ('identifier', '='):
+                        rhs = t
+                        break
+                if rhs is not None and rhs.type == 'binary_expression':
+                    for c in rhs.children:
+                        if c.type in ('+', '-'):
+                            continue
+                        if c.type == 'identifier' and var and c.text.decode() == var:
+                            continue
+                        # Whatever remains is the step value
+                        step = c.text.decode()
 
     return var, start, bound, comparator, step
 
@@ -379,22 +417,30 @@ def extract_loop_nest(root_node, target_line):
     body_lines = []
     if for_loops:
         innermost = for_loops[-1]
-        body_text = innermost.text.decode()
-        lines = body_text.split('\n')
-        in_body = False
-        for line in lines:
-            if in_body:
-                body_lines.append(line)
-            if line.strip().startswith('for') and ')' in line:
-                in_body = True
+        # Use the AST body child directly so we never accidentally include
+        # the closing brace of the for-loop itself (the text-splitting
+        # heuristic that was here before always captured it).
+        body_node = innermost.child_by_field_name('body')
+        if body_node is not None:
+            if body_node.type == 'compound_statement':
+                # Braced body: take each statement child, skip the '{' / '}'
+                # tokens so we only get the actual statements.
+                for child in body_node.children:
+                    if child.type in ('{', '}'):
+                        continue
+                    text = child.text.decode()
+                    body_lines.extend(text.splitlines())
+            else:
+                # Single unbraced statement (e.g. 'sum += arr[i][j];')
+                body_lines = body_node.text.decode().splitlines()
 
     return loop_info, body_lines
 
 
-def analyze_files(filepaths, hot_lines):
+def build_file_trees(filepaths):
     """
-    Given a list of source files and hot lines,
-    analyze each hot line against the correct source file.
+    Parse each file with the appropriate tree-sitter parser.
+    Returns a dict {filepath: (source_bytes, tree)}.
     """
     file_trees = {}
     for filepath in filepaths:
@@ -406,6 +452,15 @@ def analyze_files(filepaths, hot_lines):
             file_trees[filepath] = (source, tree)
         except Exception as e:
             print(f"Warning: could not parse {filepath}: {e}")
+    return file_trees
+
+
+def analyze_files(filepaths, hot_lines):
+    """
+    Given a list of source files and hot lines,
+    analyze each hot line against the correct source file.
+    """
+    file_trees = build_file_trees(filepaths)
 
     # Build set of hot line numbers per file for quick lookup
     hot_line_numbers = {}
@@ -468,10 +523,11 @@ def analyze_files(filepaths, hot_lines):
                     break
 
             if loop_has_direct_hot_line:
+                # Direct pattern: node = node->next
                 result = find_pointer_chase(loop)
                 if result and result not in pointer_chases:
                     pointer_chases.append(result)
-
+                # Temp-variable pattern: tmp = node->next; node = tmp
                 tmp_results = find_pointer_chase_tmp(loop)
                 if tmp_results:
                     for r in tmp_results:
@@ -516,9 +572,14 @@ def analyze_files(filepaths, hot_lines):
                     'body_lines': body_lines,
                     'array_element_sizes': {}
                 })
-            continue
+            # Do NOT continue here — also run subscript analysis so that
+            # plain array accesses on the same line (e.g. arr[i][j] alongside
+            # structs[k].val) are checked for loop order mismatch and tiling.
 
-        # Build element size map using AST for all arrays on this line
+        # Build element size map using AST for all arrays on this line.
+        # Subscripts that are part of a field access (e.g. the arr[i] inside
+        # arr[i].field) are included here; detect_patterns will correctly
+        # skip loop_order_mismatch for single-index accesses (len(indices) < 2).
         array_element_sizes = {}
         subscripts = find_subscript_on_line(root, line)
         if subscripts:
@@ -551,8 +612,8 @@ def analyze_files(filepaths, hot_lines):
                     'body_lines': body_lines,
                     'array_element_sizes': array_element_sizes
                 })
-        else:
-            #pointer chase
+        elif not field_accesses:
+            # No subscripts and no field accesses — pointer chase only path
             results.append({
                 'file': matched_filepath,
                 'line': line,
@@ -570,6 +631,498 @@ def analyze_files(filepaths, hot_lines):
             })
 
     return results
+
+
+def find_write_target_on_line(root_node, target_line):
+    """
+    Find what is being written to on a given line.
+
+    Handles:
+        x++           -> ('var', 'x', None)
+        x--           -> ('var', 'x', None)
+        x += 1        -> ('var', 'x', None)
+        x = ...       -> ('var', 'x', None)
+        s.field = ... -> ('field', 's', 'field')
+        s.field++     -> ('field', 's', 'field')
+        p->field = .. -> ('field', 'p', 'field')  (note: p is a pointer here)
+
+    Returns a tuple (kind, base_name, field_name) or None if no
+    write target is found on this line.
+
+    'kind' is 'var' for plain variable writes, 'field' for
+    struct-field writes (obj.field or obj->field).
+    """
+
+    def field_target(node):
+        """If node is a field_expression, return (base_name, field_name).
+
+        Handles:
+          s.field      -> obj is identifier
+          p->field     -> obj is identifier
+          arr[0].field -> obj is subscript_expression (base array name used)
+          arr[i].field -> obj is subscript_expression
+        """
+        children = [c for c in node.children if c.type not in ('.', '->')]
+        if len(children) == 2:
+            obj, field = children
+            if field.type != 'field_identifier':
+                return None
+            if obj.type == 'identifier':
+                return obj.text.decode(), field.text.decode()
+            # arr[0].field or arr[i].field — extract base array name
+            if obj.type == 'subscript_expression':
+                base = obj.child_by_field_name('argument')
+                if base is not None and base.type == 'identifier':
+                    return base.text.decode(), field.text.decode()
+        return None
+
+    results = []
+
+    def walk(node):
+        if node.start_point[0] + 1 != target_line:
+            for child in node.children:
+                walk(child)
+            return
+
+        # update_expression: x++ / x-- / ++x / --x
+        if node.type == 'update_expression':
+            for child in node.children:
+                if child.type == 'identifier':
+                    results.append(('var', child.text.decode(), None))
+                if child.type == 'field_expression':
+                    ft = field_target(child)
+                    if ft:
+                        results.append(('field', ft[0], ft[1]))
+
+        # assignment_expression: x = ..., x += ..., s.field = ..., p->field = ...
+        if node.type == 'assignment_expression':
+            children = [c for c in node.children
+                        if c.type not in ('=', '+=', '-=', '*=', '/=', '|=', '&=', '^=')]
+            if children:
+                lhs = children[0]
+                if lhs.type == 'identifier':
+                    results.append(('var', lhs.text.decode(), None))
+                if lhs.type == 'field_expression':
+                    ft = field_target(lhs)
+                    if ft:
+                        results.append(('field', ft[0], ft[1]))
+
+        # call_expression: atomic method calls like hits.fetch_add(1),
+        # hits.store(0), hits.exchange(5) — these all write to the object.
+        if node.type == 'call_expression':
+            func = node.child_by_field_name('function')
+            if func is not None and func.type == 'field_expression':
+                children = [c for c in func.children if c.type not in ('.', '->')]
+                if len(children) == 2:
+                    obj, method = children
+                    if (obj.type == 'identifier' and
+                            method.type == 'field_identifier' and
+                            method.text.decode() in {
+                                'fetch_add', 'fetch_sub', 'fetch_and',
+                                'fetch_or', 'fetch_xor', 'store',
+                                'exchange', 'compare_exchange_weak',
+                                'compare_exchange_strong',
+                            }):
+                        results.append(('var', obj.text.decode(), None))
+
+        for child in node.children:
+            walk(child)
+
+    walk(root_node)
+
+    # Prefer field writes (struct field accesses) over plain variable
+    # writes — a loop-counter increment (i++) on the same line as the
+    # actual statement of interest (d.a++) shouldn't shadow it.
+    for r in results:
+        if r[0] == 'field':
+            return r
+
+    # Among plain var writes, prefer the one that isn't a loop counter.
+    # Loop counters are typically single-char variables (i, j, k) that appear
+    # in the for-update (i++) on the same line as the actual write of interest.
+    # Get the enclosing loop variable to exclude it.
+    loop_vars = set()
+    loops = get_enclosing_loops(root_node, target_line)
+    for loop in loops:
+        v = get_loop_variable(loop)
+        if v:
+            loop_vars.add(v)
+
+    non_loop = [r for r in results if r[0] == 'var' and r[1] not in loop_vars]
+    if non_loop:
+        return non_loop[0]
+
+    return results[0] if results else None
+
+
+TYPE_SIZES = {
+    'char': 1, 'short': 2, 'int': 4,
+    'long': 8, 'float': 4, 'double': 8,
+}
+
+
+def get_field_size(field_decl_node):
+    """
+    Given a field_declaration node, return its size in bytes.
+    Returns (size, is_approximate).
+    """
+    text = field_decl_node.text.decode()
+
+    # Find a recognized primitive type (longest match wins, e.g.
+    # "long" vs "long long" — keep simple: just sum known keywords
+    # that map to a base size, take the largest as the base type).
+    base_size = None
+    for type_name, size in TYPE_SIZES.items():
+        if re.search(rf'\b{type_name}\b', text):
+            if base_size is None or size > base_size:
+                base_size = size
+
+    if base_size is None:
+        return None, True
+
+    # Check for array: field[N]
+    array_match = re.search(r'\[(\d+)\]', text)
+    if array_match:
+        return base_size * int(array_match.group(1)), False
+
+    # Check for pointer: pointers are 8 bytes on x86_64
+    if '*' in text:
+        return 8, False
+
+    return base_size, False
+
+
+def _extract_field_identifiers(field_decl_node):
+    """
+    Recursively find field_identifier nodes within a field_declaration,
+    handling array_declarator, pointer_declarator, and comma-separated
+    declarators (int a, b;).
+    """
+    names = []
+
+    def walk(node):
+        if node.type == 'field_identifier':
+            names.append(node.text.decode())
+            return
+        # Don't descend into nested struct/union definitions —
+        # only into declarator wrappers
+        if node.type in ('field_declaration_list',):
+            return
+        for child in node.children:
+            walk(child)
+
+    walk(field_decl_node)
+    return names
+
+
+def get_struct_kind(struct_specifier_node):
+    """
+    Returns 'struct' or 'class' depending on the node type.
+    """
+    return 'class' if struct_specifier_node.type == 'class_specifier' else 'struct'
+
+
+def get_field_types(struct_specifier_node):
+    """
+    Given a struct_specifier or class_specifier node, return a dict
+    mapping field_name -> type_string (the declared type, as written
+    in source, e.g. 'volatile long', 'int', 'char *').
+
+    Extracts the type from the AST type node rather than stripping the
+    field name from raw declaration text, so comma-separated declarations
+    like 'volatile long a, b;' are handled correctly.
+    """
+    field_types = {}
+
+    for child in struct_specifier_node.children:
+        if child.type != 'field_declaration_list':
+            continue
+        for field in child.children:
+            if field.type != 'field_declaration':
+                continue
+
+            names = _extract_field_identifiers(field)
+
+            # Collect all type-specifier children (there can be more than one,
+            # e.g. 'volatile long' has a type_qualifier node AND a primitive_type
+            # node). Stop before any declarator or punctuation node.
+            DECLARATOR_TYPES = {
+                'field_identifier', 'pointer_declarator', 'array_declarator',
+                'field_declarator_list', 'field_declaration_list', ';',
+            }
+            type_parts = []
+            for fc in field.children:
+                if fc.type in DECLARATOR_TYPES:
+                    break
+                type_parts.append(fc.text.decode().strip())
+
+            type_str = ' '.join(type_parts).strip()
+
+            for name in names:
+                field_types[name] = type_str
+
+    return field_types
+
+    return field_types
+
+
+def get_struct_field_offsets(struct_specifier_node):
+    """
+    Given a struct_specifier node (the 'struct Name { ... }' part),
+    compute the byte offset of each field, in declaration order,
+    applying standard C alignment rules (each field aligned to
+    min(field_size, 8) bytes, matching typical x86-64 ABI behaviour).
+
+    Returns a dict: {field_name: (offset, size)}.
+    Returns None if the struct contains a field whose size couldn't
+    be determined (unknown type, nested struct, etc).
+    """
+    offsets = {}
+    current_offset = 0
+
+    for child in struct_specifier_node.children:
+        if child.type != 'field_declaration_list':
+            continue
+        for field in child.children:
+            if field.type != 'field_declaration':
+                continue
+
+            size, is_approx = get_field_size(field)
+            if size is None:
+                return None  # bail — unknown field type makes offsets unreliable
+
+            # Alignment: each field is aligned to min(field_size, 8).
+            # For arrays, align on the element size (capped at 8).
+            align = min(size, 8)
+            if align > 1:
+                remainder = current_offset % align
+                if remainder:
+                    current_offset += align - remainder
+
+            # Find the field name(s) — a single declaration can declare
+            # multiple fields: "int a, b;". Field identifiers may be
+            # direct children, or nested inside array_declarator /
+            # pointer_declarator (e.g. "char pad[56];" or "int *p;").
+            field_names = _extract_field_identifiers(field)
+
+            for name in field_names:
+                offsets[name] = (current_offset, size)
+                current_offset += size
+
+    return offsets
+
+
+def find_struct_definition_for_variable(root_node, var_name):
+    """
+    Find the struct_specifier node that defines the type of `var_name`.
+
+    Handles three declaration styles:
+      1. struct data { ... } d;          (anonymous struct, instance declared inline)
+      2. typedef struct { ... } data_t;
+         data_t d;                        (typedef'd struct, instance declared separately)
+      3. struct data { ... };             (struct defined separately)
+         struct data *d;  /  struct data d;   (variable refers to it by name,
+                                                 possibly via pointer)
+
+    Returns the struct_specifier node, or None if not found.
+    """
+    # Style 1: declaration containing both struct_specifier and the variable name
+    result = _find_inline_struct_decl(root_node, var_name)
+    if result:
+        return result
+
+    # Style 3: declaration is "struct <Name> [*]var;" — find <Name>'s
+    # separately-defined struct_specifier (with a field list)
+    struct_name = _find_referenced_struct_name(root_node, var_name)
+    if struct_name:
+        result = _find_named_struct_definition_by_struct_name(root_node, struct_name)
+        if result:
+            return result
+
+    # Style 2: find var_name's type, then find that type's struct definition
+    type_name = _find_variable_type(root_node, var_name)
+    if type_name:
+        result = _find_named_struct_definition(root_node, type_name)
+        if result:
+            return result
+        # Not a typedef — maybe "Data d;" where Data is a class/struct
+        # defined directly (e.g. "class Data { ... };")
+        result = _find_named_struct_definition_by_struct_name(root_node, type_name)
+        if result:
+            return result
+
+    return None
+
+
+def _find_referenced_struct_name(node, var_name):
+    """
+    Find declarations like "struct data *d;" or "struct data d;" where
+    d is declared via a reference to a named struct (not an inline
+    definition). Returns the struct name ('data') or None.
+    """
+    if node.type == 'declaration':
+        struct_name = None
+        has_var = False
+        for child in node.children:
+            if child.type == 'struct_specifier':
+                # Only a reference (no field list) — get the name
+                has_field_list = any(c.type == 'field_declaration_list'
+                                      for c in child.children)
+                if not has_field_list:
+                    for c in child.children:
+                        if c.type == 'type_identifier':
+                            struct_name = c.text.decode()
+            # var_name might be a direct identifier, or nested inside
+            # pointer_declarator (e.g. "*d")
+            if _node_declares_identifier(child, var_name):
+                has_var = True
+
+        if struct_name and has_var:
+            return struct_name
+
+    for child in node.children:
+        result = _find_referenced_struct_name(child, var_name)
+        if result:
+            return result
+    return None
+
+
+def find_global_var_info(root_node, var_name):
+    """
+    Find a global variable declaration by name and return (type_str, size).
+    e.g. 'volatile long g_hits;' -> ('volatile long', 8)
+    Returns (None, None) if not found or type not recognized.
+    """
+    # Node types that signal the declarator has started — stop collecting type parts
+    DECLARATOR_TYPES = {'identifier', 'pointer_declarator', 'array_declarator',
+                        'init_declarator', ';'}
+
+    def walk(node):
+        if node.type == 'declaration':
+            has_var = any(_node_declares_identifier(c, var_name)
+                          for c in node.children)
+            if has_var:
+                type_parts = []
+                for child in node.children:
+                    if child.type in DECLARATOR_TYPES:
+                        break
+                    type_parts.append(child.text.decode().strip())
+                type_str = ' '.join(type_parts).strip()
+
+                size = None
+                for type_name, sz in TYPE_SIZES.items():
+                    if re.search(rf'\b{type_name}\b', type_str):
+                        size = sz
+                        break
+
+                return type_str, size
+
+        for child in node.children:
+            result = walk(child)
+            if result is not None:
+                return result
+        return None
+
+    result = walk(root_node)
+    return result if result else (None, None)
+
+
+def _node_declares_identifier(node, var_name):
+    """Check if node is/contains an identifier matching var_name
+    (searching through pointer_declarator wrappers, but not into
+    nested expressions/blocks)."""
+    if node.type == 'identifier':
+        return node.text.decode() == var_name
+    if node.type in ('pointer_declarator', 'array_declarator'):
+        for c in node.children:
+            if _node_declares_identifier(c, var_name):
+                return True
+    return False
+
+
+def _find_named_struct_definition_by_struct_name(node, struct_name):
+    """
+    Find a struct_specifier OR class_specifier with a matching name AND a
+    field_declaration_list (i.e. the actual definition, not just a reference).
+    """
+    if node.type in ('struct_specifier', 'class_specifier'):
+        has_field_list = False
+        name_matches = False
+        for c in node.children:
+            if c.type == 'field_declaration_list':
+                has_field_list = True
+            if c.type == 'type_identifier' and c.text.decode() == struct_name:
+                name_matches = True
+        if has_field_list and name_matches:
+            return node
+
+    for child in node.children:
+        result = _find_named_struct_definition_by_struct_name(child, struct_name)
+        if result:
+            return result
+    return None
+
+
+def _find_inline_struct_decl(node, var_name):
+    if node.type == 'declaration':
+        struct_spec = None
+        has_var = False
+        for child in node.children:
+            if child.type == 'struct_specifier':
+                struct_spec = child
+            if _node_declares_identifier(child, var_name):
+                has_var = True
+        if struct_spec is not None and has_var:
+            # Make sure struct_specifier actually has a field list (i.e.
+            # it's a definition, not just a reference like "struct data d;")
+            for c in struct_spec.children:
+                if c.type == 'field_declaration_list':
+                    return struct_spec
+
+    for child in node.children:
+        result = _find_inline_struct_decl(child, var_name)
+        if result:
+            return result
+    return None
+
+
+def _find_variable_type(node, var_name):
+    """Find the declared type name of var_name (for typedef'd structs/classes,
+    including pointer declarations like 'data_t *d;')."""
+    if node.type == 'declaration':
+        type_name = None
+        has_var = False
+        for child in node.children:
+            if child.type == 'type_identifier':
+                type_name = child.text.decode()
+            if _node_declares_identifier(child, var_name):
+                has_var = True
+        if type_name and has_var:
+            return type_name
+
+    for child in node.children:
+        result = _find_variable_type(child, var_name)
+        if result:
+            return result
+    return None
+
+
+def _find_named_struct_definition(node, type_name):
+    """Find a typedef'd struct definition matching type_name."""
+    if node.type == 'type_definition':
+        text = node.text.decode()
+        if type_name in text and 'struct' in text:
+            for child in node.children:
+                if child.type == 'struct_specifier':
+                    for c in child.children:
+                        if c.type == 'field_declaration_list':
+                            return child
+
+    for child in node.children:
+        result = _find_named_struct_definition(child, type_name)
+        if result:
+            return result
+    return None
 
 
 if __name__ == "__main__":

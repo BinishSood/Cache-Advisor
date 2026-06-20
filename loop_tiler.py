@@ -63,12 +63,18 @@ def get_l1_cache_size(probed_kb=None):
         return PROBED_L1_KB * 1024
 
     try:
-        path = '/sys/devices/system/cpu/cpu0/cache/index0/size'
-        with open(path) as f:
-            val = f.read().strip()
-            if val.endswith('K'):
-                return int(val[:-1]) * 1024
-            return int(val)
+        cache_base = '/sys/devices/system/cpu/cpu0/cache'
+        for idx in sorted(os.listdir(cache_base)):
+            type_file = f'{cache_base}/{idx}/type'
+            size_file = f'{cache_base}/{idx}/size'
+            with open(type_file) as f:
+                cache_type = f.read().strip()
+            if cache_type in ('Data', 'Unified'):
+                with open(size_file) as f:
+                    val = f.read().strip()
+                if val.endswith('K'):
+                    return int(val[:-1]) * 1024
+                return int(val)
     except Exception:
         pass
 
@@ -169,8 +175,14 @@ def generate_tiled_code(loop_nest, body_lines, block_size):
         )
         return pattern.sub(lambda m: rename_map[m.group(0)], line)
 
-    for body_line in body_lines:
-        lines.append(indent * (2 * n) + rename_vars(body_line).strip())
+    body_indent = indent * (2 * n)
+    if len(body_lines) == 1:
+        lines.append(body_indent + rename_vars(body_lines[0]).strip())
+    else:
+        lines.append(body_indent + '{')
+        for body_line in body_lines:
+            lines.append(body_indent + indent + rename_vars(body_line).strip())
+        lines.append(body_indent + '}')
 
     return '\n'.join(lines)
 
@@ -220,22 +232,19 @@ def should_suggest_tiling(analysis):
 
     l1_size = get_l1_cache_size()
 
-    # Use number of array dimensions (indices), not number of loops
-    num_dims = len(loop_nest)
-
-    bound_value = None
+    # Resolve each loop's bound individually and multiply them together.
+    # Using a single bound raised to num_dims is wrong when loops have
+    # different trip counts (e.g. for i<M: for j<N: with M != N).
+    working_set_elements = 1
     for var, start, bound, comparator, step in loop_nest:
+        bound_value = None
         try:
             bound_value = int(bound)
-            break
         except ValueError:
-            resolved = resolve_bound(bound, source_code)
-            if resolved:
-                bound_value = resolved
-                break
+            bound_value = resolve_bound(bound, source_code)
+        if bound_value is None:
+            return True   # can't estimate — conservatively suggest tiling
+        working_set_elements *= bound_value
 
-    if bound_value is None:
-        return True
-
-    working_set = num_arrays * (bound_value ** num_dims) * element_size
+    working_set = num_arrays * working_set_elements * element_size
     return working_set > l1_size

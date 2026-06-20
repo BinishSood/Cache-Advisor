@@ -1,7 +1,26 @@
 import re
+import os
 from loop_tiler import (get_l1_cache_size, calculate_block_size,
                         detect_element_size, generate_tiled_code,
                         should_suggest_tiling)
+
+
+def _sysfs_l1_readable():
+    """Check if L1 data cache size can be read from sysfs."""
+    cache_base = '/sys/devices/system/cpu/cpu0/cache'
+    try:
+        for idx in sorted(os.listdir(cache_base)):
+            type_file = f'{cache_base}/{idx}/type'
+            size_file = f'{cache_base}/{idx}/size'
+            with open(type_file) as f:
+                cache_type = f.read().strip()
+            if cache_type in ('Data', 'Unified'):
+                with open(size_file) as f:
+                    val = f.read().strip()
+                return val.endswith('K') or val.isdigit()
+    except Exception:
+        pass
+    return False
 
 
 def get_cache_line_size():
@@ -154,7 +173,9 @@ def detect_loop_tiling(analysis):
 
     import loop_tiler
     l1_size = get_l1_cache_size()
-    l1_is_default = loop_tiler.PROBED_L1_KB is None
+    l1_is_default = (l1_size == loop_tiler.DEFAULT_L1_SIZE and
+                     loop_tiler.PROBED_L1_KB is None and
+                     not _sysfs_l1_readable())
     block_size = calculate_block_size(l1_size, num_arrays, element_size)
     tiled_code = generate_tiled_code(loop_nest, body_lines, block_size)
 
