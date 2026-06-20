@@ -406,6 +406,7 @@ Different perf versions format the `c2c report` Pareto table differently — som
 - False sharing between adjacent array indices (`counters[0]` vs `counters[1]`) — requires runtime knowledge of which thread accesses which index
 - Chained pointer dereferences (`p->q->field`) — write target detection handles one level of indirection only
 - `std::atomic` methods with non-standard names or wrapped in abstractions
+- `static` local variables inside functions — these have global-like storage duration and could theoretically participate in real false sharing, but the tool only recognizes variables declared at file scope (true globals). A `static` variable inside a function is currently treated as a false negative, not reported.
 
 ### Sampling variance
 `perf c2c` is sampling-based. On programs with low contention (few total HITM events), results — particularly findings that depend on catching a global variable and a struct field in the same sample window (mixed findings) — can vary between runs. The core struct and variable findings (high HITM count) are stable across runs. Use `--fs-hitm-threshold` to filter low-confidence findings, and consider running the tool more than once on borderline cases.

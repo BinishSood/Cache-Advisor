@@ -989,42 +989,41 @@ def _find_referenced_struct_name(node, var_name):
 
 def find_global_var_info(root_node, var_name):
     """
-    Find a global variable declaration by name and return (type_str, size).
+    Find a GLOBAL (file-scope) variable declaration by name and return
+    (type_str, size). Only considers declarations that are direct children
+    of the translation unit — local variables and loop counters inside
+    function bodies are deliberately excluded, even if they share the
+    same name as a real global, since they live on the stack and cannot
+    genuinely participate in cross-thread false sharing.
+
     e.g. 'volatile long g_hits;' -> ('volatile long', 8)
-    Returns (None, None) if not found or type not recognized.
+    Returns (None, None) if not found at file scope, or type not recognized.
     """
-    # Node types that signal the declarator has started — stop collecting type parts
     DECLARATOR_TYPES = {'identifier', 'pointer_declarator', 'array_declarator',
                         'init_declarator', ';'}
 
-    def walk(node):
-        if node.type == 'declaration':
-            has_var = any(_node_declares_identifier(c, var_name)
-                          for c in node.children)
-            if has_var:
-                type_parts = []
-                for child in node.children:
-                    if child.type in DECLARATOR_TYPES:
-                        break
-                    type_parts.append(child.text.decode().strip())
-                type_str = ' '.join(type_parts).strip()
+    for node in root_node.children:
+        if node.type != 'declaration':
+            continue
+        has_var = any(_node_declares_identifier(c, var_name)
+                      for c in node.children)
+        if has_var:
+            type_parts = []
+            for child in node.children:
+                if child.type in DECLARATOR_TYPES:
+                    break
+                type_parts.append(child.text.decode().strip())
+            type_str = ' '.join(type_parts).strip()
 
-                size = None
-                for type_name, sz in TYPE_SIZES.items():
-                    if re.search(rf'\b{type_name}\b', type_str):
-                        size = sz
-                        break
+            size = None
+            for type_name, sz in TYPE_SIZES.items():
+                if re.search(rf'\b{type_name}\b', type_str):
+                    size = sz
+                    break
 
-                return type_str, size
+            return type_str, size
 
-        for child in node.children:
-            result = walk(child)
-            if result is not None:
-                return result
-        return None
-
-    result = walk(root_node)
-    return result if result else (None, None)
+    return None, None
 
 
 def _node_declares_identifier(node, var_name):

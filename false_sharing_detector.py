@@ -111,6 +111,15 @@ def detect_false_sharing(c2c_report_path, source_files, file_trees,
                     'cl_offset': row.get('cl_offset'),
                 })
             elif target[0] == 'var':
+                # Confirm this is genuinely a file-scope global before
+                # treating it as a candidate for false sharing — locals
+                # and loop counters can share the same name as a real
+                # global elsewhere in the file, but they live on the
+                # stack and can't actually participate in cross-thread
+                # cache line contention.
+                type_str, _ = find_global_var_info(tree.root_node, target[1])
+                if type_str is None:
+                    continue
                 resolved_vars.append({
                     'filepath': filepath,
                     'line': row['line'],
@@ -215,7 +224,7 @@ def detect_false_sharing(c2c_report_path, source_files, file_trees,
                     'hitm_pct': r['hitm_pct'],
                     'is_var': False,
                 })
-            has_globals = any(f.get('is_var') for f in mixed_fields)
+            has_globals      = any(f.get('is_var') for f in mixed_fields)
             has_struct_fields = any(not f.get('is_var') for f in mixed_fields)
             if len(mixed_fields) >= 2 and has_globals and has_struct_fields:
                 mixed_fields.sort(key=lambda f: (f['offset'] is None, f['offset']))
@@ -322,7 +331,7 @@ def detect_false_sharing(c2c_report_path, source_files, file_trees,
 def _deduplicate_findings(findings):
     """
     Deduplicate and merge findings:
-    - Struct/class/unknown: keep one per struct_var, cacheline 
+    - Struct/class/unknown: keep one per struct_var (largest field set wins)
     - Vars/mixed: merge any two findings that share at least one variable name
       into a single finding (union of their fields). This handles perf reporting
       the same physical contention under multiple cache line addresses with
@@ -335,14 +344,22 @@ def _deduplicate_findings(findings):
 
     result = []
 
-    # Struct / class / unknown — one per struct_var, cacheline
+    # Struct / class / unknown — one per (struct_var, cacheline). A single
+    # struct can span multiple cache lines and have independent false
+    # sharing problems on each one — keying by struct_var alone would
+    # collapse those into a single finding and silently drop the others.
+    # Keying by field-name set (not cacheline address) because perf can
+    # report the exact same pair of contended fields under two different
+    # cacheline addresses across samples — the field set is the more
+    # reliable signal of "is this actually the same finding".
     for kind in ('struct', 'class', 'unknown'):
-        by_sv_line = {}
+        by_sv_fields = {}
         for f in by_kind.get(kind, []):
-            key = (f['struct_var'], f['cacheline'])
-            if key not in by_sv_line or len(f['fields']) > len(by_sv_line[key]['fields']):
-                by_sv_line[key] = f
-        result.extend(by_sv_line.values())
+            field_set = frozenset(fld['name'] for fld in f['fields'])
+            key = (f['struct_var'], field_set)
+            if key not in by_sv_fields or len(f['fields']) > len(by_sv_fields[key]['fields']):
+                by_sv_fields[key] = f
+        result.extend(by_sv_fields.values())
 
     # Vars / mixed — union-merge overlapping findings
     for kind in ('vars', 'mixed'):
