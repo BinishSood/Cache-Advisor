@@ -6,7 +6,8 @@ from source_analyzer import (find_write_target_on_line,
                               get_struct_field_offsets,
                               get_struct_kind,
                               get_field_types,
-                              find_global_var_info)
+                              find_global_var_info,
+                              find_all_write_targets_in_function)
 
 CACHE_LINE_SIZE = 64
 
@@ -59,6 +60,103 @@ def _emit_degraded_finding(findings, cacheline, struct_var, entries, file_trees)
     })
 
 
+def _resolve_row(row, basename_to_path, file_trees):
+    """
+    Resolve a single perf c2c row to a write target. Returns a dict with
+    keys: kind ('field' or 'var'), struct_var, field_name, filepath,
+    line, function, hitm_pct, cl_offset — or None if unresolvable.
+
+    Handles the normal file:line lookup, and falls back to scanning a
+    matching function's body by name when the reported file is a
+    library header (e.g. an inlined std::atomic call landing in
+    atomic_base.h).
+    """
+    filepath = basename_to_path.get(row['file'])
+    target = None
+    resolved_line = row['line']
+    tree = None
+
+    if filepath and filepath in file_trees:
+        _, tree = file_trees[filepath]
+        target = find_write_target_on_line(tree.root_node, row['line'])
+
+    if target is None:
+        # Fallback: row['file'] may point into a library header (e.g.
+        # 'atomic_base.h') because GCC inlined a std::atomic method
+        # call — the debug info for the inlined instructions still
+        # references where the STL function was originally written,
+        # not the call site. The function NAME, however, usually still
+        # resolves correctly to the user's own code. Try to recover
+        # the write target by scanning that function's body in each
+        # of the user's source files instead of giving up.
+        func_name = (row['function'].rstrip('()').strip()
+                    if row.get('function') else None)
+        if func_name:
+            # A function name can collide across files — e.g. two
+            # different translation units each defining their own
+            # 'static void bump()'. When that happens, this picks the
+            # first file that has a single unambiguous write target
+            # for that name. This is a best-effort guess: if two files
+            # share a name, the wrong one could occasionally get
+            # picked. That tradeoff is intentional — the alternative
+            # (dropping the row whenever a name collides) would mean
+            # silently losing real, hardware-confirmed contention
+            # whenever a collision happens to occur on a cache line
+            # that genuinely matters, which is worse than occasionally
+            # mislabeling which variable is involved.
+            for fp, (_, t) in file_trees.items():
+                raw_targets = find_all_write_targets_in_function(
+                    t.root_node, func_name)
+                candidates = []
+                for kind, base_name, field_name, line in raw_targets:
+                    if kind == 'var':
+                        type_str, _ = find_global_var_info(
+                            t.root_node, base_name)
+                        if type_str is None:
+                            continue
+                    candidates.append((kind, base_name, field_name, line))
+                if len(candidates) == 1:
+                    kind, base_name, field_name, line = candidates[0]
+                    target = (kind, base_name, field_name)
+                    filepath = fp
+                    resolved_line = line
+                    tree = t
+                    break
+
+    if target is None:
+        return None
+
+    hitm_pct = row['lcl_hitm_pct'] + row['rmt_hitm_pct']
+
+    if target[0] == 'field':
+        return {
+            'kind': 'field',
+            'filepath': filepath,
+            'line': resolved_line,
+            'function': row['function'],
+            'hitm_pct': hitm_pct,
+            'struct_var': target[1],
+            'field_name': target[2],
+            'cl_offset': row.get('cl_offset'),
+            'cacheline': row['cacheline'],
+        }
+    elif target[0] == 'var':
+        type_str, _ = find_global_var_info(tree.root_node, target[1])
+        if type_str is None:
+            return None
+        return {
+            'kind': 'var',
+            'filepath': filepath,
+            'line': resolved_line,
+            'function': row['function'],
+            'hitm_pct': hitm_pct,
+            'var_name': target[1],
+            'cl_offset': row.get('cl_offset'),
+            'cacheline': row['cacheline'],
+        }
+    return None
+
+
 def detect_false_sharing(c2c_report_path, source_files, file_trees,
                          hitm_threshold=0, binary_path=None):
     """
@@ -82,6 +180,25 @@ def detect_false_sharing(c2c_report_path, source_files, file_trees,
     for fp in source_files:
         basename_to_path[fp.split('/')[-1]] = fp
 
+    # Global pass: resolve every row once (regardless of which perf
+    # cache-line group it came from) to determine which structs have
+    # 2+ distinct contended fields ANYWHERE in the file. perf can
+    # scatter the same struct's fields across different sample
+    # addresses, so checking this per-cacheline-group (as the mixed
+    # path below does for its own grouping) would miss real internal
+    # struct contention whenever a given sample only captured one of
+    # the struct's fields. A struct's own contention is always more
+    # specific and more useful to report than lumping its fields into
+    # a vaguer mixed finding, so this global set is used to exclude
+    # such fields from the mixed path everywhere, not just locally.
+    global_struct_fields = defaultdict(set)
+    for row in rows:
+        r = _resolve_row(row, basename_to_path, file_trees)
+        if r and r['kind'] == 'field':
+            global_struct_fields[r['struct_var']].add(r['field_name'])
+    has_own_finding_global = {sv for sv, flds in global_struct_fields.items()
+                              if len(flds) >= 2}
+
     findings = []
 
     for cacheline, group in by_cacheline.items():
@@ -89,44 +206,29 @@ def detect_false_sharing(c2c_report_path, source_files, file_trees,
         resolved_vars = []   # plain global variable writes
 
         for row in group:
-            filepath = basename_to_path.get(row['file'])
-            if not filepath or filepath not in file_trees:
+            r = _resolve_row(row, basename_to_path, file_trees)
+            if r is None:
                 continue
-
-            _, tree = file_trees[filepath]
-            target = find_write_target_on_line(tree.root_node, row['line'])
-            if not target:
-                continue
-
-            hitm_pct = row['lcl_hitm_pct'] + row['rmt_hitm_pct']
-
-            if target[0] == 'field':
+            if r['kind'] == 'field':
                 resolved.append({
-                    'filepath': filepath,
-                    'line': row['line'],
-                    'function': row['function'],
-                    'hitm_pct': hitm_pct,
-                    'struct_var': target[1],
-                    'field_name': target[2],
-                    'cl_offset': row.get('cl_offset'),
+                    'filepath': r['filepath'],
+                    'line': r['line'],
+                    'function': r['function'],
+                    'hitm_pct': r['hitm_pct'],
+                    'struct_var': r['struct_var'],
+                    'field_name': r['field_name'],
+                    'cl_offset': r['cl_offset'],
                 })
-            elif target[0] == 'var':
-                # Confirm this is genuinely a file-scope global before
-                # treating it as a candidate for false sharing — locals
-                # and loop counters can share the same name as a real
-                # global elsewhere in the file, but they live on the
-                # stack and can't actually participate in cross-thread
-                # cache line contention.
-                type_str, _ = find_global_var_info(tree.root_node, target[1])
-                if type_str is None:
-                    continue
+            elif r['kind'] == 'var':
+                # _resolve_row already confirmed this is a genuine
+                # file-scope global, not a local/loop counter.
                 resolved_vars.append({
-                    'filepath': filepath,
-                    'line': row['line'],
-                    'function': row['function'],
-                    'hitm_pct': hitm_pct,
-                    'var_name': target[1],
-                    'cl_offset': row.get('cl_offset'),
+                    'filepath': r['filepath'],
+                    'line': r['line'],
+                    'function': r['function'],
+                    'hitm_pct': r['hitm_pct'],
+                    'var_name': r['var_name'],
+                    'cl_offset': r['cl_offset'],
                 })
 
         # Deduplicate: keep best hitm_pct entry per name
@@ -171,15 +273,15 @@ def detect_false_sharing(c2c_report_path, source_files, file_trees,
             })
 
         # ── Path 2: mixed (globals + struct fields) ───────────────────────
-        # Only include struct fields whose struct_var does NOT have 2+
-        # distinct fields on this cache line — those fields get their own
-        # struct finding in Path 3 and don't need to appear here too.
+        # Only include struct fields whose struct_var does NOT have its
+        # own 2+-field finding ANYWHERE in the file (has_own_finding_global,
+        # computed once up front) — those fields get their own struct
+        # finding in Path 3 and don't need to appear here too. Checked
+        # globally rather than per-cacheline-group because perf can
+        # scatter the same struct's fields across different sample
+        # addresses, so a single group might only see one of the two
+        # fields even though the struct genuinely has its own finding.
         if resolved_vars and resolved:
-            by_sv = defaultdict(set)
-            for r in resolved:
-                by_sv[r['struct_var']].add(r['field_name'])
-            has_own_finding = {sv for sv, flds in by_sv.items() if len(flds) >= 2}
-
             mixed_fields = []
             for r in distinct_vars.values():
                 type_str, size = _get_global_info(r['var_name'])
@@ -196,7 +298,7 @@ def detect_false_sharing(c2c_report_path, source_files, file_trees,
                 })
             best_fields = {}
             for r in resolved:
-                if r['struct_var'] in has_own_finding:
+                if r['struct_var'] in has_own_finding_global:
                     continue  # already covered by a struct finding
                 key = (r['struct_var'], r['field_name'])
                 if key not in best_fields or r['hitm_pct'] > best_fields[key]['hitm_pct']:
@@ -331,11 +433,16 @@ def detect_false_sharing(c2c_report_path, source_files, file_trees,
 def _deduplicate_findings(findings):
     """
     Deduplicate and merge findings:
-    - Struct/class/unknown: keep one per struct_var (largest field set wins)
-    - Vars/mixed: merge any two findings that share at least one variable name
-      into a single finding (union of their fields). This handles perf reporting
-      the same physical contention under multiple cache line addresses with
-      different variable subsets each time.
+    - Struct/class/unknown: bucket by struct_var (fields from different
+      structs must never merge), then union-merge findings within each
+      bucket that share at least one field name. This handles perf
+      reporting overlapping-but-not-identical field subsets of the same
+      struct across different cache-line address samples — e.g. one
+      sample showing {a, b, c} and another showing only {a, c} should
+      collapse into a single comprehensive finding, not stay separate.
+    - Vars/mixed: same union-merge approach, but globally (no struct_var
+      to bucket by) — merges any two findings that share at least one
+      variable name into a single finding (union of their fields).
     """
     from collections import defaultdict
     by_kind = defaultdict(list)
@@ -344,34 +451,39 @@ def _deduplicate_findings(findings):
 
     result = []
 
-    # Struct / class / unknown — one per (struct_var, cacheline). A single
-    # struct can span multiple cache lines and have independent false
-    # sharing problems on each one — keying by struct_var alone would
-    # collapse those into a single finding and silently drop the others.
-    # Keying by field-name set (not cacheline address) because perf can
-    # report the exact same pair of contended fields under two different
-    # cacheline addresses across samples — the field set is the more
-    # reliable signal of "is this actually the same finding".
+    # Struct / class / unknown — bucket by struct_var first (a single
+    # struct can still legitimately span multiple, non-overlapping cache
+    # lines — e.g. fields {a,b} on one line and {c,z} on another — and
+    # those must stay as separate findings since they share no field
+    # names; the union-merge step below naturally preserves that
+    # distinction since it only connects findings that share a field).
     for kind in ('struct', 'class', 'unknown'):
-        by_sv_fields = {}
+        by_struct_var = defaultdict(list)
         for f in by_kind.get(kind, []):
-            field_set = frozenset(fld['name'] for fld in f['fields'])
-            key = (f['struct_var'], field_set)
-            if key not in by_sv_fields or len(f['fields']) > len(by_sv_fields[key]['fields']):
-                by_sv_fields[key] = f
-        result.extend(by_sv_fields.values())
+            by_struct_var[f['struct_var']].append(f)
+        for struct_var, sv_findings in by_struct_var.items():
+            result.extend(_union_merge(sv_findings, struct_var=struct_var,
+                                       recompute_distance=True))
 
-    # Vars / mixed — union-merge overlapping findings
+    # Vars / mixed — union-merge overlapping findings, no struct_var
     for kind in ('vars', 'mixed'):
         result.extend(_union_merge(by_kind.get(kind, [])))
 
     return result
 
 
-def _union_merge(findings):
+def _union_merge(findings, struct_var=None, recompute_distance=False):
     """
-    Merge findings that share any variable name using union-find.
+    Merge findings that share any field/variable name using union-find.
     Returns a list of merged findings, one per connected component.
+
+    struct_var: if given, preserved on merged findings (for struct/class/
+    unknown kinds) instead of the default None (vars/mixed have no
+    single struct_var).
+
+    recompute_distance: if True, recomputes 'distance' from each field's
+    offset/size after merging (struct findings use a real byte-span
+    distance; vars/mixed findings don't track this and stay None).
     """
     if not findings:
         return []
@@ -418,14 +530,25 @@ def _union_merge(findings):
             key=lambda f: (f.get('offset') is None, f.get('offset', 0))
         )
 
+        distance = None
+        if recompute_distance:
+            offs = [f['offset'] for f in merged_fields
+                    if f.get('offset') is not None and f.get('size') is not None]
+            if len(offs) >= 2:
+                min_off = min(f['offset'] for f in merged_fields
+                              if f.get('offset') is not None)
+                max_off = max(f['offset'] + f['size'] for f in merged_fields
+                              if f.get('offset') is not None and f.get('size') is not None)
+                distance = max_off - min_off
+
         base = max((findings[i] for i in indices), key=lambda f: len(f['fields']))
         merged.append({
             'pattern':    'false_sharing',
             'cacheline':  base['cacheline'],
-            'struct_var': None,
+            'struct_var': struct_var,
             'kind':       base['kind'],
             'fields':     merged_fields,
-            'distance':   None,
+            'distance':   distance,
         })
 
     return merged

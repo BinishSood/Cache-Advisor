@@ -472,6 +472,14 @@ def analyze_files(filepaths, hot_lines):
 
     results = []
 
+    # System/library headers (e.g. inlined STL code) can never be
+    # provided as source by the user — skip those silently. A hot line
+    # in the user's own project that simply wasn't passed as an
+    # argument is a different, actionable situation — warn once per
+    # distinct missing file, not once per hot line.
+    SYSTEM_HEADER_PREFIXES = ('/usr/include', '/usr/lib', '/usr/local/include')
+    warned_files = set()
+
     for entry in hot_lines:
         hot_file = entry['file']
         line = entry['line']
@@ -486,7 +494,10 @@ def analyze_files(filepaths, hot_lines):
                 break
 
         if matched_filepath is None or matched_filepath not in file_trees:
-            print(f"Warning: hot line in {hot_file} but source not provided — skipping")
+            is_system_header = hot_file.startswith(SYSTEM_HEADER_PREFIXES)
+            if not is_system_header and hot_file not in warned_files:
+                print(f"Warning: hot line in {hot_file} but source not provided — skipping")
+                warned_files.add(hot_file)
             continue
 
         source, tree = file_trees[matched_filepath]
@@ -987,55 +998,96 @@ def _find_referenced_struct_name(node, var_name):
     return None
 
 
+def _is_static_declaration(node):
+    """Check if a 'declaration' node has a 'static' storage class specifier."""
+    for child in node.children:
+        if child.type == 'storage_class_specifier' and child.text.decode().strip() == 'static':
+            return True
+    return False
+
+
 def find_global_var_info(root_node, var_name):
     """
-    Find a GLOBAL (file-scope) variable declaration by name and return
-    (type_str, size). Only considers declarations that are direct children
-    of the translation unit — local variables and loop counters inside
-    function bodies are deliberately excluded, even if they share the
-    same name as a real global, since they live on the stack and cannot
-    genuinely participate in cross-thread false sharing.
+    Find a variable declaration with static storage duration by name and
+    return (type_str, size). This includes:
+      - true file-scope globals (direct children of the translation unit)
+      - 'static' local variables declared inside a function body
+
+    Both categories live in the same .data/.bss memory class and persist
+    for the program's lifetime, so both can genuinely participate in
+    cross-thread false sharing. Ordinary automatic/stack locals (loop
+    counters, regular local variables) are deliberately excluded — they
+    live on a per-call stack frame and cannot be the same memory across
+    threads or calls, even if they share a name with something else.
 
     e.g. 'volatile long g_hits;' -> ('volatile long', 8)
-    Returns (None, None) if not found at file scope, or type not recognized.
+    e.g. 'static long counter;' (inside a function) -> ('static long', 8)
+    Returns (None, None) if not found, or type not recognized.
     """
     DECLARATOR_TYPES = {'identifier', 'pointer_declarator', 'array_declarator',
                         'init_declarator', ';'}
 
+    def extract_type_and_size(node):
+        type_parts = []
+        for child in node.children:
+            if child.type in DECLARATOR_TYPES:
+                break
+            type_parts.append(child.text.decode().strip())
+        type_str = ' '.join(type_parts).strip()
+
+        size = None
+        for type_name, sz in TYPE_SIZES.items():
+            if re.search(rf'\b{type_name}\b', type_str):
+                size = sz
+                break
+
+        return type_str, size
+
+    # First: true file-scope globals (direct children of translation unit).
     for node in root_node.children:
         if node.type != 'declaration':
             continue
         has_var = any(_node_declares_identifier(c, var_name)
                       for c in node.children)
         if has_var:
-            type_parts = []
-            for child in node.children:
-                if child.type in DECLARATOR_TYPES:
-                    break
-                type_parts.append(child.text.decode().strip())
-            type_str = ' '.join(type_parts).strip()
+            return extract_type_and_size(node)
 
-            size = None
-            for type_name, sz in TYPE_SIZES.items():
-                if re.search(rf'\b{type_name}\b', type_str):
-                    size = sz
-                    break
+    # Second: 'static' local variables anywhere in the file (including
+    # inside function bodies). The static check filters out ordinary
+    # stack locals — only declarations explicitly marked 'static' match.
+    def walk_for_static(node):
+        if node.type == 'declaration' and _is_static_declaration(node):
+            has_var = any(_node_declares_identifier(c, var_name)
+                          for c in node.children)
+            if has_var:
+                return extract_type_and_size(node)
+        for child in node.children:
+            result = walk_for_static(child)
+            if result is not None:
+                return result
+        return None
 
-            return type_str, size
-
-    return None, None
+    result = walk_for_static(root_node)
+    return result if result else (None, None)
 
 
 def _node_declares_identifier(node, var_name):
     """Check if node is/contains an identifier matching var_name
-    (searching through pointer_declarator wrappers, but not into
-    nested expressions/blocks)."""
+    (searching through pointer_declarator and array_declarator wrappers,
+    and through init_declarator's 'declarator' field only — never its
+    'value' field, so an initializer expression like 'g_total = g_base'
+    can't cause 'g_base' to be mistaken for the declared name. Does not
+    recurse into nested expressions/blocks)."""
     if node.type == 'identifier':
         return node.text.decode() == var_name
     if node.type in ('pointer_declarator', 'array_declarator'):
         for c in node.children:
             if _node_declares_identifier(c, var_name):
                 return True
+    if node.type == 'init_declarator':
+        declarator = node.child_by_field_name('declarator')
+        if declarator is not None:
+            return _node_declares_identifier(declarator, var_name)
     return False
 
 
@@ -1122,6 +1174,148 @@ def _find_named_struct_definition(node, type_name):
         if result:
             return result
     return None
+
+
+def _find_function_declarator(node):
+    """Walk a function_definition's children to find its function_declarator
+    (handles plain functions and functions returning pointers, where the
+    declarator is wrapped in an extra pointer_declarator layer)."""
+    for c in node.children:
+        if c.type == 'function_declarator':
+            return c
+        if c.type == 'pointer_declarator':
+            inner = _find_function_declarator(c)
+            if inner is not None:
+                return inner
+    return None
+
+
+def _find_function_definition_by_name(root_node, function_name):
+    """
+    Find a function_definition node whose name matches function_name.
+    Searches the whole file recursively. Only matches plain free
+    functions (not class member functions / qualified names), which
+    covers the common case of pthread/std::thread worker functions.
+    """
+    def walk(node):
+        if node.type == 'function_definition':
+            declarator = _find_function_declarator(node)
+            if declarator is not None:
+                for c in declarator.children:
+                    if c.type == 'identifier' and c.text.decode() == function_name:
+                        return node
+        for child in node.children:
+            result = walk(child)
+            if result is not None:
+                return result
+        return None
+
+    return walk(root_node)
+
+
+def find_all_write_targets_in_function(root_node, function_name):
+    """
+    Locate a function by name and scan its ENTIRE body (not filtered by
+    line number) for write targets — variable increments/assignments,
+    struct field writes, and atomic method calls (fetch_add, store, etc).
+
+    This exists for perf rows where the reported source file is a
+    library header (e.g. atomic_base.h) because GCC inlined a
+    std::atomic method call — the function NAME still correctly
+    resolves to the user's code even though the line number doesn't.
+    Once the right function is located, the actual write target is
+    recovered from the AST instead of trusting perf's misattributed
+    file:line.
+
+    Returns a list of (kind, base_name, field_name, line) tuples — one
+    per distinct write target found in the function body. Callers
+    should only trust the result when exactly one entry is returned;
+    more than one means the function writes to multiple locations and
+    the specific perf sample can't be unambiguously attributed to one
+    of them.
+    """
+    func_node = _find_function_definition_by_name(root_node, function_name)
+    if func_node is None:
+        return []
+
+    body = None
+    for c in func_node.children:
+        if c.type == 'compound_statement':
+            body = c
+            break
+    if body is None:
+        return []
+
+    results = []
+
+    def field_target(node):
+        children = [c for c in node.children if c.type not in ('.', '->')]
+        if len(children) == 2:
+            obj, field = children
+            if field.type != 'field_identifier':
+                return None
+            if obj.type == 'identifier':
+                return obj.text.decode(), field.text.decode()
+            if obj.type == 'subscript_expression':
+                base = obj.child_by_field_name('argument')
+                if base is not None and base.type == 'identifier':
+                    return base.text.decode(), field.text.decode()
+        return None
+
+    def walk(node):
+        line = node.start_point[0] + 1
+
+        if node.type == 'update_expression':
+            for child in node.children:
+                if child.type == 'identifier':
+                    results.append(('var', child.text.decode(), None, line))
+                if child.type == 'field_expression':
+                    ft = field_target(child)
+                    if ft:
+                        results.append(('field', ft[0], ft[1], line))
+
+        if node.type == 'assignment_expression':
+            children = [c for c in node.children
+                        if c.type not in ('=', '+=', '-=', '*=', '/=', '|=', '&=', '^=')]
+            if children:
+                lhs = children[0]
+                if lhs.type == 'identifier':
+                    results.append(('var', lhs.text.decode(), None, line))
+                if lhs.type == 'field_expression':
+                    ft = field_target(lhs)
+                    if ft:
+                        results.append(('field', ft[0], ft[1], line))
+
+        if node.type == 'call_expression':
+            func = node.child_by_field_name('function')
+            if func is not None and func.type == 'field_expression':
+                children = [c for c in func.children if c.type not in ('.', '->')]
+                if len(children) == 2:
+                    obj, method = children
+                    if (obj.type == 'identifier' and
+                            method.type == 'field_identifier' and
+                            method.text.decode() in {
+                                'fetch_add', 'fetch_sub', 'fetch_and',
+                                'fetch_or', 'fetch_xor', 'store',
+                                'exchange', 'compare_exchange_weak',
+                                'compare_exchange_strong',
+                            }):
+                        results.append(('var', obj.text.decode(), None, line))
+
+        for child in node.children:
+            walk(child)
+
+    walk(body)
+
+    # Deduplicate by (kind, base_name, field_name) — keep the first
+    # occurrence if the same target is written via multiple statements.
+    seen = {}
+    for r in results:
+        key = (r[0], r[1], r[2])
+        if key not in seen:
+            seen[key] = r
+
+    return list(seen.values())
 
 
 if __name__ == "__main__":

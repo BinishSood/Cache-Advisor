@@ -10,7 +10,7 @@ Built on top of Valgrind's Cachegrind profiler, Linux `perf c2c`, and tree-sitte
 
 Valgrind's Cachegrind tells you *where* cache misses happen. It does not tell you *why*, or *what to fix*. That gap — between "line 47 has 50,000 LLC misses" and "swap your loop order" — is what Cache Advisor fills.
 
-For multithreaded programs, `perf c2c` identifies cache lines that different threads are fighting over — but it does not tell you which variables or struct fields are involved or how to fix it. Cache Advisor connects the profiler output to your source code and produces a concrete fix.
+For multithreaded programs, `perf c2c` identifies cache lines that different threads are fighting over — but it does not tell you which variables or struct fields are involved, or how to fix it. Cache Advisor connects the profiler output to your source code via AST analysis and produces a concrete fix.
 
 ---
 
@@ -72,34 +72,25 @@ for (int i = 0; i < N; i += BLOCK)
 ```
 
 ### 5. False Sharing (multithreaded programs)
-When two threads write to different locations that share a 64-byte cache line, every write by one thread invalidates the other thread's cached copy of the entire line — even though the threads are touching logically independent data.
+When two threads write to different variables or struct fields that happen to share a 64-byte cache line, every write by one thread invalidates the other thread's cached copy of the entire line — even though the threads are touching logically independent data.
 
 ```c
 struct counters {
     volatile long hits;    // thread 1 writes this
     volatile long misses;  // thread 2 writes this
 } stats;
-// hits and misses share a cache line —
+// hits and misses are 8 bytes apart — same cache line
 // every write by either thread forces the other to re-fetch
 ```
 
-Cache Advisor detects this using `perf c2c`, maps the contended cache line back to the variables and struct fields involved via AST analysis, and tells you exactly what to fix:
+Cache Advisor detects this using `perf c2c`, maps the contended cache line back to your source via AST analysis, and reports the fix: add `alignas(64)` to each contended field or variable so it lands on its own cache line. This is a hardware-guaranteed fix — a `alignas(64)` variable can never share a cache line with anything else, so there's no need to re-verify after applying it.
 
-```c
-// Add alignas(64) so each field gets its own cache line
-struct counters {
-    alignas(64) volatile long hits;
-    alignas(64) volatile long misses;
-};
-```
+Findings are reported in three categories, and more than one can fire for the same physical cache line if warranted:
+- **vars** — two or more plain global variables sharing a cache line
+- **struct** — two or more fields of the same struct/class sharing a cache line
+- **mixed** — a global variable and a struct field sharing a cache line, where the struct field's own struct doesn't already have its own dedicated finding
 
-False sharing is reported as **three distinct categories**, even when they occur on the same physical cache line, because each represents a different root cause and a different fix:
-
-- **Global variable false sharing** — two or more plain globals share a line
-- **Struct field false sharing** — two or more fields of the same struct/class share a line
-- **Mixed false sharing** — a global variable and a struct field (belonging to a struct that has no internal contention of its own) share a line
-
-Supports C structs and C++ classes. Also detects false sharing between plain global variables and `std::atomic` variables. Works on programs using pthreads, `std::thread`, or OpenMP.
+Supports C structs and C++ classes, plain global variables, and `std::atomic<T>` variables (`++`, `fetch_add`, `fetch_sub`, `store`, `exchange`, `compare_exchange_weak/strong`, and similar). Works on programs using pthreads, `std::thread`, or OpenMP.
 
 ---
 
@@ -107,7 +98,7 @@ Supports C structs and C++ classes. Also detects false sharing between plain glo
 
 **For Cachegrind analysis (patterns 1–4):** Linux or any OS supported by Valgrind, Python 3.10+, GCC or G++, Valgrind. Works in VMs and containers.
 
-**For false sharing detection as well as Cachegrind analysis (patterns 1–5):** Linux x86-64 with Intel Haswell+ or AMD Zen 4+, `perf` installed, hardware PMU access, `addr2line` (part of `binutils`, normally preinstalled), Valgrind, Python 3.10+, GCC or G++. Does not work on ARM. Works on KVM VMs with PMU passthrough enabled; generally does not work on VirtualBox or Apple Silicon VMs.
+**For false sharing detection as well as Cachegrind analysis (patterns 1–5):** Linux x86-64 with Intel Haswell+ or AMD Zen 4+, `perf` installed, hardware PMU access, Valgrind, Python 3.10+, GCC or G++, `binutils` (for `addr2line`). Does not work on ARM. Works on KVM VMs with PMU passthrough enabled; generally does not work on VirtualBox or Apple Silicon VMs.
 
 ### 1. Clone the repository
 
@@ -123,12 +114,12 @@ For Cachegrind analysis only:
 sudo apt install valgrind gcc g++
 ```
 
-For false sharing detection, also install `perf` and `binutils` (for `addr2line`):
+For false sharing detection, also install `perf` and `binutils`:
 ```bash
 sudo apt install linux-tools-common linux-tools-$(uname -r) binutils
 ```
 
-Note: `linux-tools-$(uname -r)` installs the perf build that matches your running kernel. If your kernel updates, re-run this command.
+Note: `linux-tools-$(uname -r)` installs the perf build that matches your running kernel. If your kernel updates, re-run this command. `binutils` provides `addr2line`, used as a fallback when a `perf` version omits embedded line numbers from its report.
 
 ### 3. Install Python dependencies
 
@@ -165,13 +156,19 @@ python3 main.py your_program.cpp
 
 Cache Advisor compiles your program, runs Cachegrind, runs `perf c2c` (if the code is multithreaded), and reports all findings in a single unified report.
 
-### Directory mode — multi-file projects
+### Multi-file projects
+
+```bash
+python3 main.py main.c worker.c structs.h
+```
+
+or, as a directory:
 
 ```bash
 python3 main.py src/
 ```
 
-Finds all `.c` and `.cpp` files, detects which has `main()`, compiles them together, and analyzes.
+Directory mode finds all `.c`/`.cpp`/`.cc`/`.cxx` files recursively, confirms a file with `main()` exists, compiles everything together, and analyzes. Both forms compile and link all matched files into a single binary — listing files explicitly and pointing at a directory containing the same files are functionally equivalent, aside from directory mode's extra Makefile/`main()` sanity checks.
 
 ### Manual mode
 
@@ -189,13 +186,13 @@ python3 main.py annotated.txt your_program.c
 **perf c2c only (pattern 5 — false sharing):**
 ```bash
 gcc -g -O2 -pthread -no-pie -o program your_program.c
-perf c2c record -g -- ./program
-perf c2c report --stdio --show-all -f > c2c_report.txt
+perf c2c record -- ./program
+perf c2c report --stdio -f > c2c_report.txt
 
 python3 main.py c2c_report.txt your_program.c
 ```
 
-Note: `-no-pie` and `-g` are required so that, on perf versions that omit source line numbers from the report, Cache Advisor can resolve them via `addr2line` against the compiled binary. In manual mode, if the perf version omits line numbers, those specific access rows are silently excluded from analysis entirely
+`-no-pie` is required: PIE/ASLR randomizes the binary's load address on every run, so the runtime addresses `perf` records won't match the binary's static addresses, which breaks `addr2line` resolution. Auto mode already compiles with `-no-pie` for you; only manual mode needs it added explicitly. Note that manual mode cannot use the `addr2line` fallback at all (no compiled binary path is available to it), so `perf` versions that omit line numbers from their report will have those specific rows dropped in manual mode even though they'd resolve correctly in auto mode.
 
 **Both together:**
 ```bash
@@ -338,28 +335,31 @@ your_program.c
 your_program.c
       │
       ▼
-  [gcc/g++ -g -O2 -pthread -no-pie]   ← -no-pie keeps addresses static for addr2line
+  [gcc/g++ -g -O2 -pthread -no-pie]
       │
       ▼
-  [perf c2c record -g]
+  [perf c2c record]
       │  hardware HITM samples → perf.data
       ▼
   [perf c2c report --stdio]
-      │  "file:line has X% HITM on cache line 0x..." (or just a code address,
-      │   resolved to file:line via addr2line if the perf version omits it)
+      │  "file:line has X% HITM on cache line 0x..."
+      │  (falls back to addr2line when perf omits line numbers)
       ▼
   [perf_c2c_parser.py]
       │  [{cacheline, cl_offset, file, line, function, hitm_pct}, ...]
       ▼
   [source_analyzer.py]            ← same AST engine as above
-      │  "line N writes to var_name" or "line N writes to struct_var.field_name"
+      │  "line N writes to struct_var.field_name" or "...to global var_name"
+      │  falls back to scanning the named function's body when the
+      │  reported file is a library header (inlined std::atomic calls)
       ▼
   [false_sharing_detector.py]
-      │  groups writes by cache line, splits into vars / struct / mixed
-      │  categories, merges overlapping perf samples of the same contention
+      │  groups by cache line, validates globals, deduplicates
+      │  overlapping/duplicate samples, classifies into
+      │  vars / struct / mixed
       ▼
   [false_sharing_reporter.py]
-      │  formats each category as a separate finding with an alignas(64) fix
+      │  formats finding with fix suggestion
       ▼
   [reporter.py]                   ← unified report with all findings
 ```
@@ -387,29 +387,33 @@ On systems where sysfs does not expose cache info (VMs, some containers), this g
 
 If `perf c2c` is not supported on your hardware or VM, Cache Advisor detects this automatically, prints an explanation, and skips false sharing analysis — Cachegrind-based analysis still runs and reports fully.
 
-### perf output format compatibility
-Different perf versions format the `c2c report` Pareto table differently — some embed the source line number directly (`file.c:42`), others omit it. Cache Advisor handles both: when the line number is missing, it resolves the code address back to a source line using `addr2line` against the binary it compiled. This requires the binary to be compiled with `-no-pie` (already done automatically in auto mode) so that the runtime addresses perf records match the static addresses in the binary's debug info.
-
 ### What it can detect
-- Structs and C++ classes with fields written by different threads on the same cache line
+- Structs and C++ classes with fields written by different threads on the same cache line, reported with the field span correctly recomputed even when perf scatters the same contention across multiple sample addresses
 - Both `struct Foo { ... } var;` (inline) and separately declared structs/classes
 - Pointer-to-struct patterns (`struct Foo *p; p->field++`)
 - Array-of-structs patterns (`arr[i].field++`) — finding is always hardware-confirmed by perf
 - Structs defined in header files (when the header is passed alongside the source file)
-- Plain global variables written by different threads on the same cache line
-- `std::atomic<T>` variables (`++`, `fetch_add`, `store`, `exchange` and variants)
-- A mix of global variables and struct fields contending on the same cache line — reported separately from any internal struct field contention also occurring on that struct
+- Plain global variables written by different threads on the same cache line, distinguished from same-named local variables and loop counters even when those happen to live elsewhere in the same file
+- `static` local variables — these have static storage duration just like true globals and are recognized as genuine false-sharing candidates, even though their name is only visible inside the function that declares them
+- `std::atomic<T>` variables, including when GCC inlines the atomic operation into a libstdc++ header (e.g. `atomic_base.h`) — the tool recovers the real call site by scanning the reported function's body in your source, rather than dropping the finding
+- A mix of global variables and struct fields contending on the same cache line
 - Structs with unrecognized field types (e.g. typedefs) — byte distance computed from perf's cache-line offset data rather than AST analysis; fix suggestion still generated
-- Standard C alignment/padding rules (System V AMD64 ABI) are applied when computing struct field offsets, so fields separated by compiler-inserted padding are measured correctly
 
 ### What it cannot detect
 - False sharing between adjacent array indices (`counters[0]` vs `counters[1]`) — requires runtime knowledge of which thread accesses which index
 - Chained pointer dereferences (`p->q->field`) — write target detection handles one level of indirection only
 - `std::atomic` methods with non-standard names or wrapped in abstractions
-- `static` local variables inside functions — these have global-like storage duration and could theoretically participate in real false sharing, but the tool only recognizes variables declared at file scope (true globals). A `static` variable inside a function is currently treated as a false negative, not reported.
+
+### Known tradeoff: same function name across multiple files
+If two different source files each define a function with the same name (e.g. two files both have a file-local `static void worker()`), and a contention event needs to be recovered via the function-name fallback (the inlined-`std::atomic` case above), the tool attributes the event to the first matching file it finds. This is a deliberate best-effort choice: the alternative — dropping the row whenever a name collision exists — was tried and rejected, because it silently lost real, hardware-confirmed findings whenever a collision happened to occur on a cache line that genuinely mattered. The tradeoff is that in this specific, fairly narrow scenario, the variable name attributed to a finding could occasionally be the wrong file's, even though the underlying contention is real.
 
 ### Sampling variance
-`perf c2c` is sampling-based. On programs with low contention (few total HITM events), results — particularly findings that depend on catching a global variable and a struct field in the same sample window (mixed findings) — can vary between runs. The core struct and variable findings (high HITM count) are stable across runs. Use `--fs-hitm-threshold` to filter low-confidence findings, and consider running the tool more than once on borderline cases.
+`perf c2c` is sampling-based, and can report the same physical contention scattered across multiple sample addresses, or as overlapping-but-not-identical subsets of a struct's fields, across different runs or even within one run. The tool merges these automatically — duplicate and overlapping findings for the same struct or cache line are combined into a single comprehensive finding rather than reported separately. On programs with very low contention (few total HITM events), results can still vary between runs at the margins. Running the tool multiple times and checking for consistent findings is recommended for low-confidence cases. Use `--fs-hitm-threshold` to filter these out.
+
+### Platform note
+Struct field alignment and padding are governed by the platform ABI — this tool assumes the System V AMD64 ABI (Linux/macOS x86-64), which is also what `alignas(64)` fix suggestions are computed against. Behavior on other ABIs (e.g. Windows LLP64) is not validated.
+
+---
 
 ## Assumptions and limitations
 
@@ -417,17 +421,16 @@ Different perf versions format the `c2c report` Pareto table differently — som
 - **Loop bounds**: if bounds are variable (e.g. `N`), the tool resolves them from `#define` and `const int` declarations. Computed or runtime bounds are not supported.
 - **Element type detection**: uses the AST to resolve array element types. Falls back to regex. Templated types such as `std::vector<std::vector<int>>` cannot be resolved — defaults to 4 bytes (int). Use `--element-size` to override.
 - **`--element-size` is global**: applies to every array on every hot line, not to a specific array.
-- **Struct size**: calculated by summing field sizes with standard System V AMD64 alignment rules applied. Bitfields and unrecognized field types are not accounted for — the estimated size may differ from `sizeof`. The tool warns when this happens.
+- **Struct size**: calculated by summing known primitive field sizes. Compiler padding and bitfields are not accounted for — the estimated size may differ from `sizeof`. The tool warns when this happens.
 - **1D flat arrays with computed indices**: patterns like `arr[i*N+j]` are not detected as loop order mismatches — only `arr[i][j]` style 2D array indexing is analyzed.
 - **Pointer chasing in recursive functions**: not detected. Only loop-body pointer updates are analyzed.
 - **Dynamic patterns only**: only code paths actually executed during the Cachegrind run are analyzed.
 - **Compiler optimization**: compiles with `-O1`. Higher optimization levels may hide patterns.
-- **Platform**: alignment rules assume the System V AMD64 ABI (Linux/macOS x86-64 and ARM64). Struct offset calculations are not accurate for Windows x64 (LLP64, `long` is 4 bytes) or 32-bit targets.
 
 ### False sharing analysis
 - **Array-of-structs**: when two threads write to fields of adjacent array elements (e.g. `arr[0].a` and `arr[1].b`), the finding is always hardware-confirmed by perf. The reported byte distance reflects intra-struct field offsets, which may differ from the actual across-element distance.
-- **Multi-file projects**: struct definitions in header files are found only if the header is explicitly passed to the tool alongside the source file.
-- **Manual mode line resolution**: if the perf version in use omits source line numbers and no binary is available (manual mode), affected findings are silently dropped.
+- **Multi-file projects**: struct definitions in header files are found only if the header is explicitly passed to the tool alongside the source file. See also the function-name-collision tradeoff noted above for multi-file projects specifically.
+- **Fixes are hardware-guaranteed**: `alignas(64)` is a compiler- and hardware-enforced guarantee, not a heuristic — once applied, the fixed field or variable cannot share a cache line with anything else, so there's no need to re-run the tool to verify the fix worked.
 
 ---
 
@@ -441,10 +444,8 @@ cache_advisor/
 ├── pattern_detector.py          # Cachegrind pattern detection rules
 ├── reporter.py                  # unified report formatting and output
 ├── loop_tiler.py                # block size calculation and tiled code generation
-├── perf_c2c_parser.py           # parses perf c2c report --stdio output, resolves
-│                                 # missing line numbers via addr2line
-├── false_sharing_detector.py    # false sharing detection, categorization, and
-│                                 # cross-sample deduplication
+├── perf_c2c_parser.py           # parses perf c2c report --stdio output
+├── false_sharing_detector.py    # false sharing detection logic
 ├── false_sharing_reporter.py    # false sharing finding formatting
 ├── false_sharing_pipeline.py    # perf c2c sub-pipeline orchestration
 ├── cache_probe/

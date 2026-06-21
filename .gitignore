@@ -26,3 +26,5 @@ requirements.txt
 perf.data
 perf.data.old
 *.data
+
+.DS_Store
